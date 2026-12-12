@@ -11,3 +11,10 @@ Use previous answers; if an answer is vague or clarification rounds are exhauste
 Examples:
 - "Data Analyst, Bangalore" -> clear (needs_clarification=false, country_code="in").
 - "Engineer, Texas" -> unclear (ask discipline; ask state or specific city, country_code="us")."""
+
+P2_PLAN_SEARCH = (
+    "Plan a job-postings search by calling search_jobs. Make 1-3 calls using distinct "
+    "title variants employers really use. `what` holds title words only; `where` holds the "
+    "location only. Target {target} postings. {broaden_hint} "
+    "Previous searches (do not repeat): {searches_run}."
+)

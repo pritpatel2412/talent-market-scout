@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
-from scout import adzuna, config, llm, prompts
+from scout import adzuna, analytics, config, llm, prompts
 from scout.schemas import ClarifyDecision
 from scout.state import ScoutState
 
@@ -202,9 +204,263 @@ def ask_user(state: ScoutState) -> dict[str, Any]:
     }
 
 
+_SENIORITY_RE = re.compile(
+    r"\b(senior|sr\.?|lead|principal|staff|junior|jr\.?|mid[- ]level|entry[- ]level|associate)\b",
+    re.IGNORECASE,
+)
+
+
+def _search_signature(args: dict[str, Any]) -> tuple[str, str, int, int]:
+    return (
+        str(args.get("what") or "").casefold().strip(),
+        str(args.get("where") or "").casefold().strip(),
+        int(args.get("max_days_old") or config.ADZUNA_DEFAULT_MAX_DAYS_OLD),
+        int(args.get("distance") or 0),
+    )
+
+
+def _strip_seniority(title: str) -> str:
+    cleaned = _SENIORITY_RE.sub("", title)
+    return re.sub(r"\s+", " ", cleaned).strip() or title.strip()
+
+
+def _widen_location(location: str) -> str:
+    if "," in location:
+        parts = [part.strip() for part in location.split(",") if part.strip()]
+        if len(parts) > 1:
+            return ", ".join(parts[1:])
+    return location.strip()
+
+
+def _sanitize_search_args(
+    raw_args: dict[str, Any],
+    *,
+    role: str,
+    location: str,
+    country: str,
+    target: int,
+    retries: int,
+) -> dict[str, Any]:
+    default_days = (
+        config.ADZUNA_BROADEN_MAX_DAYS_OLD if retries >= 1 else config.ADZUNA_DEFAULT_MAX_DAYS_OLD
+    )
+    default_pages = 2 if target > 50 else 1
+
+    what = str(raw_args.get("what") or role).strip() or role
+    if retries >= 1:
+        what = _strip_seniority(what)
+    where = str(raw_args.get("where") or location).strip() or location
+    max_days = max(
+        1,
+        min(int(raw_args.get("max_days_old") or default_days), config.ADZUNA_BROADEN_MAX_DAYS_OLD),
+    )
+    if retries >= 1:
+        max_days = config.ADZUNA_BROADEN_MAX_DAYS_OLD
+    pages = max(1, min(int(raw_args.get("pages") or default_pages), config.ADZUNA_MAX_PAGES))
+
+    args: dict[str, Any] = {
+        "what": what,
+        "where": where,
+        "country": country,
+        "max_days_old": max_days,
+        "pages": pages,
+    }
+    raw_distance = raw_args.get("distance")
+    if retries >= 2:
+        dist_val = int(raw_distance) if raw_distance else config.ADZUNA_BROADEN_DISTANCE_KM
+        args["distance"] = max(1, dist_val)
+    elif raw_distance and int(raw_distance) > 0 and retries >= 1:
+        args["distance"] = int(raw_distance)
+    return args
+
+
+def _fallback_search_plan(
+    *,
+    role: str,
+    location: str,
+    country: str,
+    seniority: str | None,
+    target: int,
+    retries: int,
+    seen_sigs: set[tuple[str, str, int, int]],
+) -> list[dict[str, Any]]:
+    """Deterministic search plan honoring the broaden ladder without repeating queries."""
+    pages = 2 if target > 50 else 1
+    candidates: list[dict[str, Any]] = []
+
+    if retries == 0:
+        base_what = f"{seniority} {role}".strip() if seniority and seniority.lower() not in role.lower() else role
+        candidates.append(
+            {"what": base_what, "where": location, "country": country, "max_days_old": config.ADZUNA_DEFAULT_MAX_DAYS_OLD, "pages": pages}
+        )
+        if base_what != role:
+            candidates.append(
+                {"what": role, "where": location, "country": country, "max_days_old": config.ADZUNA_DEFAULT_MAX_DAYS_OLD, "pages": pages}
+            )
+    elif retries == 1:
+        stripped = _strip_seniority(role)
+        candidates.append(
+            {"what": stripped, "where": location, "country": country, "max_days_old": config.ADZUNA_BROADEN_MAX_DAYS_OLD, "pages": pages}
+        )
+        if stripped != role:
+            candidates.append(
+                {"what": role, "where": location, "country": country, "max_days_old": config.ADZUNA_BROADEN_MAX_DAYS_OLD, "pages": pages}
+            )
+        candidates.append(
+            {
+                "what": stripped,
+                "where": location,
+                "country": country,
+                "max_days_old": config.ADZUNA_BROADEN_MAX_DAYS_OLD,
+                "pages": pages,
+                "distance": config.ADZUNA_BROADEN_DISTANCE_KM,
+            }
+        )
+    else:
+        stripped = _strip_seniority(role)
+        widened_loc = _widen_location(location)
+        candidates.append(
+            {
+                "what": stripped,
+                "where": widened_loc,
+                "country": country,
+                "max_days_old": config.ADZUNA_BROADEN_MAX_DAYS_OLD,
+                "pages": pages,
+                "distance": config.ADZUNA_BROADEN_DISTANCE_KM,
+            }
+        )
+        words = stripped.split()
+        if len(words) > 1:
+            candidates.append(
+                {
+                    "what": words[-1],
+                    "where": widened_loc,
+                    "country": country,
+                    "max_days_old": config.ADZUNA_BROADEN_MAX_DAYS_OLD,
+                    "pages": pages,
+                    "distance": config.ADZUNA_BROADEN_DISTANCE_KM,
+                }
+            )
+
+    planned: list[dict[str, Any]] = []
+    for idx, args in enumerate(candidates, 1):
+        sig = _search_signature(args)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        planned.append(
+            {
+                "id": f"fallback_{retries}_{idx}",
+                "name": "search_jobs",
+                "type": "tool_call",
+                "args": args,
+            }
+        )
+    return planned[:3]
+
+
 def plan_search(state: ScoutState) -> dict[str, Any]:
-    """Stub search planner node."""
-    return {"planned_calls": []}
+    """Plan 1-3 search_jobs tool calls via MODEL_FAST, falling back deterministically."""
+    decision = state.get("decision", {})
+    req = state.get("request", {})
+    role = str(decision.get("role") or req.get("role") or "").strip()
+    location = str(decision.get("location") or req.get("location") or "").strip()
+    country = str(decision.get("country_code") or "us").strip().lower()
+    seniority = decision.get("seniority") or req.get("seniority")
+    remote = bool(req.get("remote", False))
+    target = int(req.get("target") or config.TARGET)
+    retries = int(state.get("retries", 0))
+    broaden_hint = str(state.get("broaden_hint") or "")
+    searches_run = list(state.get("searches_run", []))
+
+    seen_sigs = {_search_signature(entry) for entry in searches_run}
+    planned_calls: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    source = "model"
+
+    sys_prompt = prompts.P2_PLAN_SEARCH.format(
+        target=target,
+        broaden_hint=broaden_hint or "Initial pass: use standard recent window (max_days_old=60).",
+        searches_run=json.dumps(
+            [
+                {k: s[k] for k in ("what", "where", "max_days_old", "distance") if k in s}
+                for s in searches_run
+            ]
+        ),
+    )
+    user_lines = [
+        f"Role: {role}",
+        f"Location: {location}",
+        f"Country code: {country}",
+        f"Seniority: {seniority or '(not specified)'}",
+        f"Remote preferred: {remote}",
+        f"Broaden retry: {retries}",
+    ]
+
+    raw_tool_calls: list[dict[str, Any]] = []
+    llm_failed = False
+    try:
+        model = llm.tool_llm([adzuna.search_jobs], model=config.MODEL_FAST)
+        ai_msg = model.invoke([SystemMessage(content=sys_prompt), HumanMessage(content="\n".join(user_lines))])
+        raw_tool_calls = list(getattr(ai_msg, "tool_calls", []) or [])
+    except Exception as exc:
+        llm_failed = True
+        logger.warning("plan_search tool-bound LLM failed; using Python fallback: %s", exc)
+        warnings.append(f"Search planner LLM failed ({type(exc).__name__}); using Python fallback plan.")
+
+    repeated_count = 0
+    for idx, tc in enumerate(raw_tool_calls, 1):
+        if not isinstance(tc, dict) or tc.get("name") != "search_jobs":
+            continue
+        raw_args = tc.get("args")
+        if not isinstance(raw_args, dict):
+            continue
+        args = _sanitize_search_args(
+            raw_args,
+            role=role,
+            location=location,
+            country=country,
+            target=target,
+            retries=retries,
+        )
+        sig = _search_signature(args)
+        if sig in seen_sigs:
+            repeated_count += 1
+            continue
+        seen_sigs.add(sig)
+        planned_calls.append(
+            {
+                "id": str(tc.get("id") or f"call_{retries}_{idx}"),
+                "name": "search_jobs",
+                "type": "tool_call",
+                "args": args,
+            }
+        )
+        if len(planned_calls) >= 3:
+            break
+
+    if not planned_calls:
+        source = "fallback"
+        if not llm_failed:
+            if repeated_count > 0:
+                warnings.append("Search planner repeated previous queries; Python broaden ladder applied.")
+            else:
+                warnings.append("Search planner emitted no usable tool calls; using Python fallback plan.")
+        planned_calls = _fallback_search_plan(
+            role=role,
+            location=location,
+            country=country,
+            seniority=seniority,
+            target=target,
+            retries=retries,
+            seen_sigs=seen_sigs,
+        )
+
+    logger.info("Planned search_jobs calls (source=%s): %s", source, [c["args"] for c in planned_calls])
+    update: dict[str, Any] = {"planned_calls": planned_calls}
+    if warnings:
+        update["warnings"] = warnings
+    return update
 
 
 def approve_plan(state: ScoutState) -> dict[str, Any]:
@@ -213,13 +469,80 @@ def approve_plan(state: ScoutState) -> dict[str, Any]:
 
 
 def fetch_postings(state: ScoutState) -> dict[str, Any]:
-    """Stub posting fetcher node."""
-    return {
-        "postings": [],
-        "total_matches": 0,
-        "duplicates_removed": 0,
-        "reposts": 0,
+    """Execute planned search_jobs calls, merge with prior postings, and dedupe."""
+    planned_calls = list(state.get("planned_calls", []))
+    decision = state.get("decision", {})
+    req = state.get("request", {})
+    assessed_country = str(decision.get("country_code") or "").strip().lower()
+    fallback_where = str(decision.get("location") or req.get("location") or "").strip()
+
+    newly_fetched: list[dict[str, Any]] = []
+    searches_run_entries: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    existing_total = state.get("total_matches")
+    first_total: int | None = int(existing_total) if existing_total else None
+
+    for idx, tc in enumerate(planned_calls, 1):
+        args = dict(tc.get("args") or {})
+        if assessed_country in config.SUPPORTED_COUNTRIES:
+            args["country"] = assessed_country
+        if not str(args.get("where") or "").strip() and fallback_where:
+            args["where"] = fallback_where
+
+        tool_call = {
+            "id": str(tc.get("id") or f"exec_{idx}"),
+            "name": "search_jobs",
+            "type": "tool_call",
+            "args": args,
+        }
+        msg = adzuna.search_jobs.invoke(tool_call)
+        artifact = getattr(msg, "artifact", None) or {}
+        postings = list(artifact.get("postings") or [])
+        total = int(artifact.get("total") or 0)
+        note = str(artifact.get("note") or "")
+
+        if first_total is None:
+            first_total = total
+        elif first_total == 0 and total > 0:
+            first_total = total
+
+        searches_run_entries.append(
+            {
+                **args,
+                "returned": len(postings),
+                "total": total,
+                "note": note,
+            }
+        )
+        if note and note != "live" and not note.startswith("cache hits:"):
+            warnings.append(f"Adzuna ({args.get('what', '')} / {args.get('where', '')}): {note}")
+
+        newly_fetched.extend(postings)
+
+    combined = list(state.get("postings", [])) + newly_fetched
+    deduped, dups_this_pass, reposts_this_pass = analytics.dedupe(combined)
+    duplicates_removed = int(state.get("duplicates_removed", 0)) + dups_this_pass
+    reposts = int(state.get("reposts", 0)) + reposts_this_pass
+
+    logger.info(
+        "Fetched %d postings -> %d deduped (duplicates_removed=%d, reposts=%d)",
+        len(newly_fetched),
+        len(deduped),
+        duplicates_removed,
+        reposts,
+    )
+
+    update: dict[str, Any] = {
+        "postings": deduped,
+        "total_matches": first_total or 0,
+        "duplicates_removed": duplicates_removed,
+        "reposts": reposts,
+        "searches_run": searches_run_entries,
     }
+    if warnings:
+        update["warnings"] = warnings
+    return update
 
 
 def screen_relevance(state: ScoutState) -> dict[str, Any]:

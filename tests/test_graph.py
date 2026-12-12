@@ -9,10 +9,11 @@ from typing import Annotated, get_args, get_origin, get_type_hints
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from scout import adzuna, cli, config, graph, llm
+from scout import adzuna, cli, config, graph, llm, nodes
 
 from scout.schemas import (
     BatchAnalysis,
@@ -409,6 +410,22 @@ def _fake_structured_factory(responses: list[object]):
     return lambda schema, primary, backup=None, max_tokens=2000: _FakeChain()
 
 
+def _fake_tool_llm_factory(calls_per_turn: list[list[dict]]):
+    idx = {"n": 0}
+
+    class _FakeToolLLM:
+        def invoke(self, _messages: object) -> AIMessage:
+            tcs = calls_per_turn[min(idx["n"], len(calls_per_turn) - 1)]
+            idx["n"] += 1
+            return AIMessage(content="", tool_calls=tcs)
+
+    return lambda tools=None, model=None, max_tokens=2000: _FakeToolLLM()
+
+
+def _mock_empty_adzuna(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: ([], 0, "live"))
+
+
 def test_cli_skeleton_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         llm,
@@ -427,6 +444,18 @@ def test_cli_skeleton_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
             ]
         ),
     )
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [
+                [{"id": "c1", "name": "search_jobs", "args": {"what": "x", "where": "y", "country": "us", "max_days_old": 60, "pages": 1}}],
+                [{"id": "c2", "name": "search_jobs", "args": {"what": "x", "where": "y", "country": "us", "max_days_old": 90, "pages": 1}}],
+                [{"id": "c3", "name": "search_jobs", "args": {"what": "x", "where": "y", "country": "us", "max_days_old": 90, "pages": 1, "distance": 50}}],
+            ]
+        ),
+    )
+    _mock_empty_adzuna(monkeypatch)
     result = cli.run_cli("x", "y")
     assert result["retries"] == config.MAX_RETRIES
     assert result["brief"]["role"] == "x"
@@ -452,6 +481,8 @@ def test_hitl_clear_request_does_not_pause(monkeypatch: pytest.MonkeyPatch) -> N
             ]
         ),
     )
+    monkeypatch.setattr(llm, "tool_llm", _fake_tool_llm_factory([[]]))
+    _mock_empty_adzuna(monkeypatch)
     app = graph.build_graph()
     cfg = {"configurable": {"thread_id": "t-clear"}, "max_concurrency": config.MAX_CONCURRENCY}
     result = app.invoke(
@@ -491,6 +522,8 @@ def test_hitl_vague_request_pauses_and_resumes_same_thread(monkeypatch: pytest.M
             ]
         ),
     )
+    monkeypatch.setattr(llm, "tool_llm", _fake_tool_llm_factory([[]]))
+    _mock_empty_adzuna(monkeypatch)
     app = graph.build_graph()
     cfg = {"configurable": {"thread_id": "t-vague-1"}, "max_concurrency": config.MAX_CONCURRENCY}
     paused = app.invoke(
@@ -546,6 +579,8 @@ def test_hitl_vague_answers_twice_continues_with_assumption(monkeypatch: pytest.
             ]
         ),
     )
+    monkeypatch.setattr(llm, "tool_llm", _fake_tool_llm_factory([[]]))
+    _mock_empty_adzuna(monkeypatch)
     app = graph.build_graph()
     cfg = {"configurable": {"thread_id": "t-notsure-2"}, "max_concurrency": config.MAX_CONCURRENCY}
 
@@ -642,4 +677,146 @@ def test_llm_factory_builds_structured_and_tool_llms(monkeypatch: pytest.MonkeyP
 
     bound = llm.tool_llm()
     assert bound is not None
+
+
+def test_plan_search_uses_model_args_logs_and_overrides_country(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [
+                [
+                    {
+                        "id": "tc_1",
+                        "name": "search_jobs",
+                        "args": {"what": "Data Analyst", "where": "", "country": "us", "max_days_old": 45, "pages": 2},
+                    },
+                    {
+                        "id": "tc_2",
+                        "name": "search_jobs",
+                        "args": {"what": "BI Analyst", "where": "Bangalore", "country": "gb", "max_days_old": 60, "pages": 2},
+                    },
+                ]
+            ]
+        ),
+    )
+    caplog.set_level("INFO")
+    out = nodes.plan_search(
+        {
+            "request": {"role": "Data Analyst", "location": "Bangalore", "target": 100},
+            "decision": {"role": "Data Analyst", "location": "Bangalore", "country_code": "in"},
+            "retries": 0,
+            "searches_run": [],
+        }
+    )
+    planned = out["planned_calls"]
+    assert len(planned) == 2
+    assert planned[0]["args"]["country"] == "in"
+    assert planned[0]["args"]["where"] == "Bangalore"
+    assert planned[1]["args"]["what"] == "BI Analyst"
+    assert "Planned search_jobs calls (source=model)" in caplog.text
+    assert "BI Analyst" in caplog.text
+
+
+def test_plan_search_falls_back_when_tool_llm_fails_or_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _BrokenToolLLM:
+        def invoke(self, _messages: object) -> object:
+            raise RuntimeError("tool_use_failed")
+
+    monkeypatch.setattr(llm, "tool_llm", lambda *a, **kw: _BrokenToolLLM())
+    out = nodes.plan_search(
+        {
+            "request": {"role": "Data Analyst", "location": "Bangalore", "seniority": "senior", "target": 100},
+            "decision": {"role": "Data Analyst", "location": "Bangalore", "country_code": "in", "seniority": "senior"},
+            "retries": 0,
+            "searches_run": [],
+        }
+    )
+    assert out["planned_calls"]
+    assert out["planned_calls"][0]["args"]["what"] == "senior Data Analyst"
+    assert out["planned_calls"][0]["args"]["country"] == "in"
+    assert out["warnings"]
+
+
+def test_plan_search_blocks_repeated_queries_with_broaden_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [
+                [
+                    {
+                        "id": "dup_1",
+                        "name": "search_jobs",
+                        "args": {"what": "Senior Data Analyst", "where": "Austin, Texas", "country": "us", "max_days_old": 90, "pages": 2},
+                    }
+                ]
+            ]
+        ),
+    )
+    out = nodes.plan_search(
+        {
+            "request": {"role": "Senior Data Analyst", "location": "Austin, Texas", "target": 100},
+            "decision": {"role": "Senior Data Analyst", "location": "Austin, Texas", "country_code": "us"},
+            "retries": 1,
+            "broaden_hint": "Broaden step 1",
+            "searches_run": [
+                {"what": "Data Analyst", "where": "Austin, Texas", "max_days_old": 90, "distance": 0},
+            ],
+        }
+    )
+    assert out["planned_calls"]
+    args = out["planned_calls"][0]["args"]
+    # Repeated query rejected; fallback applied broaden ladder step (distance=50 or unstripped variant)
+    assert (args["what"], args["where"], args["max_days_old"], args.get("distance", 0)) != (
+        "Data Analyst",
+        "Austin, Texas",
+        90,
+        0,
+    )
+
+
+def test_fetch_postings_merges_dedupes_and_sets_total_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_search(country: str, what: str, where: str, max_days_old: int, pages: int, distance: int | None = None):
+        calls.append((what, country))
+        if what == "Data Analyst":
+            return (
+                [
+                    {"id": "1", "title": "Data Analyst", "company": "Acme", "location": "Bangalore", "description": "SQL"},
+                    {"id": "2", "title": "Data Analyst", "company": "Beta", "location": "Bangalore", "description": "Python"},
+                ],
+                293,
+                "live",
+            )
+        return (
+            [
+                {"id": "1", "title": "Data Analyst", "company": "Acme", "location": "Bangalore", "description": "SQL"},
+                {"id": "3", "title": "Data Analyst", "company": "Beta", "location": "Bangalore", "description": "Python"},
+                {"id": "4", "title": "BI Analyst", "company": "Gamma", "location": "Bangalore", "description": "Power BI"},
+            ],
+            120,
+            "live",
+        )
+
+    monkeypatch.setattr(adzuna, "search", fake_search)
+    out = nodes.fetch_postings(
+        {
+            "decision": {"country_code": "in", "location": "Bangalore"},
+            "planned_calls": [
+                {"id": "c1", "name": "search_jobs", "type": "tool_call", "args": {"what": "Data Analyst", "where": "Bangalore", "country": "us"}},
+                {"id": "c2", "name": "search_jobs", "type": "tool_call", "args": {"what": "BI Analyst", "where": "Bangalore", "country": "in"}},
+            ],
+        }
+    )
+    assert calls == [("Data Analyst", "in"), ("BI Analyst", "in")]
+    assert out["total_matches"] == 293
+    assert len(out["postings"]) == 3
+    assert out["duplicates_removed"] == 2
+    assert out["reposts"] == 1
+    assert len(out["searches_run"]) == 2
+
 
