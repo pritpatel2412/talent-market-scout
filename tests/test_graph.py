@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from operator import add
+from pathlib import Path
 from typing import Annotated, get_args, get_origin, get_type_hints
 
+import httpx
 import pytest
 from pydantic import ValidationError
+
+from scout import adzuna, config
 
 from scout.schemas import (
     BatchAnalysis,
@@ -90,3 +95,233 @@ def test_state_reducers_and_fields() -> None:
         hint = hints[reducer_key]
         assert get_origin(hint) is Annotated, reducer_key
         assert add in get_args(hint), reducer_key
+
+
+def _sample_adzuna_payload(count: int = 2, n_items: int = 2) -> dict:
+    return {
+        "count": count,
+        "results": [
+            {
+                "id": str(100 + i),
+                "title": f"Data Analyst {i}",
+                "description": "SQL Python dashboarding role.",
+                "created": "2026-12-10T10:00:00Z",
+                "company": {"display_name": "Acme Corp"},
+                "location": {"display_name": "Bangalore"},
+                "salary_min": 1000000,
+                "salary_max": 1400000,
+                "salary_is_predicted": "0",
+                "redirect_url": f"https://example.com/job/{100 + i}",
+            }
+            for i in range(n_items)
+        ],
+    }
+
+
+def _configure_adzuna_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    adzuna.reset_run_state()
+    monkeypatch.setattr(config, "ADZUNA_APP_ID", "test-app-id")
+    monkeypatch.setattr(config, "ADZUNA_APP_KEY", "secret-app-key-9999")
+
+
+def test_adzuna_429_retry_after_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_adzuna_env(monkeypatch)
+    calls = 0
+    sleeps: list[float] = []
+    clock = [10.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "5"})
+        return httpx.Response(200, json=_sample_adzuna_payload(count=2, n_items=2))
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    postings, total, note = adzuna.search(
+        "in",
+        "Data Analyst",
+        "Bangalore",
+        pages=1,
+        transport=httpx.MockTransport(handler),
+        cache_dir=tmp_path,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+    )
+    assert calls == 2
+    assert len(postings) == 2
+    assert total == 2
+    assert note == "live"
+    assert sleeps[0] == 5.0
+
+
+def test_adzuna_timeout_exhausts_retries_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_adzuna_env(monkeypatch)
+    calls = 0
+    sleeps: list[float] = []
+    clock = [10.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    postings, total, note = adzuna.search(
+        "us",
+        "Software Engineer",
+        "Texas",
+        pages=1,
+        transport=httpx.MockTransport(handler),
+        cache_dir=tmp_path,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+    )
+    assert calls == 4
+    assert postings == []
+    assert total == 0
+    assert "timed out" in note.lower()
+    assert "Retries exhausted" in note
+    # Retry 1 backs off 2s, then throttle tops up 0.5s to keep >= 2.5s between HTTP calls
+    assert sleeps == [2.0, 0.5, 4.0, 8.0]
+
+
+def test_adzuna_401_fails_fast_without_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    _configure_adzuna_env(monkeypatch)
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401)
+
+    postings, total, note = adzuna.search(
+        "us",
+        "Data Analyst",
+        "Austin",
+        pages=2,
+        transport=httpx.MockTransport(handler),
+        cache_dir=tmp_path,
+        sleep_fn=lambda s: sleeps.append(s),
+        now_fn=lambda: 10.0,
+    )
+    assert calls == 1
+    assert sleeps == []
+    assert postings == []
+    assert total == 0
+    assert "401" in note
+    assert "secret-app-key-9999" not in caplog.text
+    assert "secret-app-key-9999" not in note
+
+
+def test_adzuna_cache_hit_ttl_and_throttle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_adzuna_env(monkeypatch)
+    calls = 0
+    sleeps: list[float] = []
+    clock = [100.0]
+    wall = [1000.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        page = request.url.path.rsplit("/", 1)[-1]
+        if page == "1":
+            return httpx.Response(200, json=_sample_adzuna_payload(count=60, n_items=50))
+        return httpx.Response(200, json=_sample_adzuna_payload(count=60, n_items=10))
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    transport = httpx.MockTransport(handler)
+    postings1, total1, note1 = adzuna.search(
+        "us",
+        "Data Analyst",
+        "Austin",
+        pages=2,
+        transport=transport,
+        cache_dir=tmp_path,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+        wall_time_fn=lambda: wall[0],
+    )
+    assert calls == 2
+    assert len(postings1) == 60
+    assert total1 == 60
+    assert note1 == "live"
+    assert sleeps == [config.ADZUNA_MIN_INTERVAL_S]
+
+    # Cache hit within 24h TTL makes 0 HTTP requests
+    postings2, total2, note2 = adzuna.search(
+        "us",
+        "Data Analyst",
+        "Austin",
+        pages=2,
+        transport=transport,
+        cache_dir=tmp_path,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+        wall_time_fn=lambda: wall[0] + 100.0,
+    )
+    assert calls == 2
+    assert len(postings2) == 60
+    assert total2 == 60
+    assert "cache hits: 2" in note2
+
+    # Ensure cache files never contain API keys
+    cache_files = list(tmp_path.glob("*.json"))
+    assert len(cache_files) == 2
+    for cf in cache_files:
+        raw_text = cf.read_text(encoding="utf-8")
+        assert "secret-app-key-9999" not in raw_text
+        assert "test-app-id" not in raw_text
+
+    # Cache expires after 24h TTL
+    wall[0] += config.CACHE_TTL_S + 1
+    postings3, _, _ = adzuna.search(
+        "us",
+        "Data Analyst",
+        "Austin",
+        pages=2,
+        transport=transport,
+        cache_dir=tmp_path,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: clock[0],
+        wall_time_fn=lambda: wall[0],
+    )
+    assert calls == 4
+    assert len(postings3) == 60
+
+
+def test_adzuna_max_api_calls_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure_adzuna_env(monkeypatch)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_sample_adzuna_payload(count=500, n_items=50))
+
+    adzuna._api_calls_used = config.MAX_API_CALLS - 1
+    postings, total, note = adzuna.search(
+        "us",
+        "Software Engineer",
+        "Austin",
+        pages=3,
+        transport=httpx.MockTransport(handler),
+        cache_dir=tmp_path,
+        sleep_fn=lambda s: None,
+        now_fn=lambda: 100.0,
+    )
+    assert calls == 1
+    assert len(postings) == 50
+    assert total == 500
+    assert "budget" in note.lower()
+
