@@ -9,6 +9,7 @@ from typing import Annotated, get_args, get_origin, get_type_hints
 
 import httpx
 import pytest
+from langgraph.types import Command
 from pydantic import ValidationError
 
 from scout import adzuna, cli, config, graph, llm
@@ -396,12 +397,235 @@ def test_graph_topology_matches_spec() -> None:
     assert "screen_relevance -.-> merge_analysis" in mermaid
 
 
-def test_cli_skeleton_runs_end_to_end() -> None:
+def _fake_structured_factory(responses: list[object]):
+    idx = {"n": 0}
+
+    class _FakeChain:
+        def invoke(self, _messages: object) -> object:
+            item = responses[min(idx["n"], len(responses) - 1)]
+            idx["n"] += 1
+            return item
+
+    return lambda schema, primary, backup=None, max_tokens=2000: _FakeChain()
+
+
+def test_cli_skeleton_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="x",
+                    location="y",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=[],
+                )
+            ]
+        ),
+    )
     result = cli.run_cli("x", "y")
     assert result["retries"] == config.MAX_RETRIES
     assert result["brief"]["role"] == "x"
     assert result["brief"]["location"] == "y"
     assert "Skeleton brief for x in y" in result["brief_markdown"]
+
+
+def test_hitl_clear_request_does_not_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Data Analyst",
+                    location="Bangalore",
+                    country_code="in",
+                    seniority=None,
+                    assumptions=[],
+                )
+            ]
+        ),
+    )
+    app = graph.build_graph()
+    cfg = {"configurable": {"thread_id": "t-clear"}, "max_concurrency": config.MAX_CONCURRENCY}
+    result = app.invoke(
+        {"request": {"role": "Data Analyst", "location": "Bangalore"}, "auto_approve": True},
+        cfg,
+    )
+    assert "__interrupt__" not in result
+    assert result["clarify_rounds"] == 0
+    assert result["decision"]["country_code"] == "in"
+
+
+def test_hitl_vague_request_pauses_and_resumes_same_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                # Even if model neglects to ask on round 0, VAGUE_ROLES guard must force a question
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Engineer",
+                    location="Texas",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=[],
+                ),
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Software Engineer",
+                    location="Austin, Texas",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=[],
+                ),
+            ]
+        ),
+    )
+    app = graph.build_graph()
+    cfg = {"configurable": {"thread_id": "t-vague-1"}, "max_concurrency": config.MAX_CONCURRENCY}
+    paused = app.invoke(
+        {"request": {"role": "Engineer", "location": "Texas"}, "auto_approve": True},
+        cfg,
+    )
+    assert "__interrupt__" in paused
+    payload = paused["__interrupt__"][0].value
+    assert payload["type"] == "clarify"
+    assert 1 <= len(payload["questions"]) <= 3
+
+    resumed = app.invoke(Command(resume=["Software Engineer, Austin"]), cfg)
+    assert "__interrupt__" not in resumed
+    assert resumed["clarify_rounds"] == 1
+    assert resumed["decision"]["role"] == "Software Engineer"
+    assert resumed["decision"]["location"] == "Austin, Texas"
+    assert len(resumed["qa"]) == 1
+
+
+def test_hitl_vague_answers_twice_continues_with_assumption(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=True,
+                    questions=["What kind of engineer?", "Whole Texas or a city?"],
+                    role="Engineer",
+                    location="Texas",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=[],
+                ),
+                ClarifyDecision(
+                    needs_clarification=True,
+                    questions=["Any specialty preference (e.g. Software, Data)?"],
+                    role="Engineer",
+                    location="Texas",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=[],
+                ),
+                ClarifyDecision(
+                    needs_clarification=True,
+                    questions=["Should not be asked after round 2"],
+                    role="Software Engineer",
+                    location="Texas",
+                    country_code="us",
+                    seniority=None,
+                    assumptions=["Assumed Software Engineer statewide in Texas after vague answers."],
+                ),
+            ]
+        ),
+    )
+    app = graph.build_graph()
+    cfg = {"configurable": {"thread_id": "t-notsure-2"}, "max_concurrency": config.MAX_CONCURRENCY}
+
+    step1 = app.invoke({"request": {"role": "Engineer", "location": "Texas"}, "auto_approve": True}, cfg)
+    assert "__interrupt__" in step1
+    step2 = app.invoke(Command(resume=["not sure", "not sure"]), cfg)
+    assert "__interrupt__" in step2
+    step3 = app.invoke(Command(resume=["not sure"]), cfg)
+    assert "__interrupt__" not in step3
+    assert step3["clarify_rounds"] == config.MAX_CLARIFY
+    assert step3["decision"]["needs_clarification"] is False
+    assert step3["assumptions"]
+    assert "Assumed Software Engineer" in step3["assumptions"][0]
+
+
+def test_hitl_unsupported_country_ends_with_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Data Analyst",
+                    location="Tokyo, Japan",
+                    country_code="unsupported",
+                    seniority=None,
+                    assumptions=[],
+                )
+            ]
+        ),
+    )
+    result = cli.run_cli("Data Analyst", "Tokyo, Japan", auto_approve=True)
+    assert result["decision"]["country_code"] == "unsupported"
+    assert "not in an Adzuna-supported country" in result["brief_markdown"]
+    assert result["warnings"]
+
+
+def test_hitl_empty_location_asks_then_exits_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Data Analyst",
+                    location="",
+                    country_code="unsupported",
+                    seniority=None,
+                    assumptions=[],
+                ),
+                ClarifyDecision(
+                    needs_clarification=True,
+                    questions=["Which city and country should we search?"],
+                    role="Data Analyst",
+                    location="",
+                    country_code="unsupported",
+                    seniority=None,
+                    assumptions=[],
+                ),
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Data Analyst",
+                    location="",
+                    country_code="unsupported",
+                    seniority=None,
+                    assumptions=["No valid location supplied after 2 rounds."],
+                ),
+            ]
+        ),
+    )
+    answers = iter([["???"], ["???"]])
+    result = cli.run_cli("Data Analyst", "", auto_approve=True, input_fn=lambda _p: next(answers))
+    assert result["clarify_rounds"] == 2
+    assert result["decision"]["country_code"] == "unsupported"
+    assert "not in an Adzuna-supported country" in result["brief_markdown"]
 
 
 def test_llm_factory_builds_structured_and_tool_llms(monkeypatch: pytest.MonkeyPatch) -> None:
