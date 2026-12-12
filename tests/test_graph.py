@@ -325,3 +325,46 @@ def test_adzuna_max_api_calls_budget(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert total == 500
     assert "budget" in note.lower()
 
+
+def test_search_jobs_tool_returns_short_content_and_artifact(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_postings = _sample_adzuna_payload(count=42, n_items=3)["results"]
+    recorded: dict[str, object] = {}
+
+    def fake_search(country: str, what: str, where: str, max_days_old: int, pages: int, distance: int | None = None):
+        recorded.update(
+            country=country,
+            what=what,
+            where=where,
+            max_days_old=max_days_old,
+            pages=pages,
+            distance=distance,
+        )
+        return fake_postings, 42, "x" * 260
+
+    monkeypatch.setattr(adzuna, "search", fake_search)
+
+    msg = adzuna.search_jobs.invoke(
+        {
+            "name": "search_jobs",
+            "args": {
+                "what": "Data Analyst",
+                "where": "Bangalore",
+                "country": "in",
+                "max_days_old": 120,
+                "pages": 10,
+                "distance": 50,
+            },
+            "id": "call_1",
+            "type": "tool_call",
+        }
+    )
+    assert msg.type == "tool"
+    assert isinstance(msg.content, str)
+    assert len(msg.content) < 200
+    assert "3 postings, 42 total matches." in msg.content
+    assert msg.artifact["total"] == 42
+    assert len(msg.artifact["postings"]) == 3
+    assert recorded["max_days_old"] == config.ADZUNA_BROADEN_MAX_DAYS_OLD
+    assert recorded["pages"] == config.ADZUNA_MAX_PAGES
+    assert recorded["distance"] == 50
+

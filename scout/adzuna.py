@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+from langchain_core.tools import tool
 
 from scout import config
 
@@ -275,3 +276,27 @@ def search(
         notes.append(f"cache hits: {cache_hits}")
     note = "; ".join(notes) if notes else "live"
     return collected, total_count, note
+
+
+@tool(response_format="content_and_artifact")
+def search_jobs(
+    what: str,
+    where: str,
+    country: str,
+    max_days_old: int = config.ADZUNA_DEFAULT_MAX_DAYS_OLD,
+    pages: int = 2,
+    distance: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Search real job postings. what: job title keywords only. where: city or region."""
+    postings, total, note = search(
+        country=country,
+        what=what,
+        where=where,
+        max_days_old=min(max_days_old, config.ADZUNA_BROADEN_MAX_DAYS_OLD),
+        pages=min(pages, config.ADZUNA_MAX_PAGES),
+        distance=distance,
+    )
+    summary = f"{len(postings)} postings, {total} total matches. {note}"
+    if len(summary) >= 200:
+        summary = summary[:196] + "..."
+    return summary, {"postings": postings, "total": total, "note": note}
