@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from scout import adzuna, config
+from scout import adzuna, cli, config, graph, llm
 
 from scout.schemas import (
     BatchAnalysis,
@@ -367,4 +367,55 @@ def test_search_jobs_tool_returns_short_content_and_artifact(monkeypatch: pytest
     assert recorded["max_days_old"] == config.ADZUNA_BROADEN_MAX_DAYS_OLD
     assert recorded["pages"] == config.ADZUNA_MAX_PAGES
     assert recorded["distance"] == 50
+
+
+def test_graph_topology_matches_spec() -> None:
+    app = graph.build_graph()
+    mermaid = app.get_graph().draw_mermaid()
+    for node_name in (
+        "intake",
+        "assess_request",
+        "ask_user",
+        "plan_search",
+        "approve_plan",
+        "fetch_postings",
+        "screen_relevance",
+        "broaden",
+        "analyse_batch",
+        "merge_analysis",
+        "write_brief",
+    ):
+        assert node_name in mermaid
+    assert "assess_request -.-> ask_user" in mermaid
+    assert "assess_request -.-> plan_search" in mermaid
+    assert "assess_request -.-> __end__" in mermaid
+    assert "plan_search -.-> approve_plan" in mermaid
+    assert "plan_search -.-> fetch_postings" in mermaid
+    assert "screen_relevance -.-> broaden" in mermaid
+    assert "screen_relevance -.-> analyse_batch" in mermaid
+    assert "screen_relevance -.-> merge_analysis" in mermaid
+
+
+def test_cli_skeleton_runs_end_to_end() -> None:
+    result = cli.run_cli("x", "y")
+    assert result["retries"] == config.MAX_RETRIES
+    assert result["brief"]["role"] == "x"
+    assert result["brief"]["location"] == "y"
+    assert "Skeleton brief for x in y" in result["brief_markdown"]
+
+
+def test_llm_factory_builds_structured_and_tool_llms(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "GROQ_API_KEY", "dummy-groq-key")
+
+    fast_model = llm.chat("openai/gpt-oss-20b")
+    qwen_model = llm.chat("qwen/qwen3.8-27b")
+    assert fast_model.reasoning_effort == "low"
+    assert qwen_model.reasoning_effort is None
+
+    structured_runnable = llm.structured(ClarifyDecision, "openai/gpt-oss-20b", "openai/gpt-oss-120b")
+    assert hasattr(structured_runnable, "fallbacks")
+    assert len(structured_runnable.fallbacks) == 1
+
+    bound = llm.tool_llm()
+    assert bound is not None
 
