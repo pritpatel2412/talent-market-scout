@@ -11,7 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
 from scout import adzuna, analytics, config, llm, prompts
-from scout.schemas import ClarifyDecision
+from scout.schemas import ClarifyDecision, RelevanceScreen
 from scout.state import ScoutState
 
 logger = logging.getLogger(__name__)
@@ -545,18 +545,89 @@ def fetch_postings(state: ScoutState) -> dict[str, Any]:
     return update
 
 
+_TITLE_SCREEN_CHUNK = 100
+
+
 def screen_relevance(state: ScoutState) -> dict[str, Any]:
-    """Stub relevance screener node."""
-    return {"relevant": list(state.get("postings", []))}
+    """Screen unique job titles for role relevance using P3; drop unknown refs."""
+    postings = list(state.get("postings", []))
+    if not postings:
+        return {"relevant": []}
+
+    decision = state.get("decision", {})
+    req = state.get("request", {})
+    role = str(decision.get("role") or req.get("role") or "").strip()
+
+    unique_titles: dict[str, str] = {}
+    for p in postings:
+        raw_title = str(p.get("title") or "").strip()
+        key = raw_title.casefold()
+        if key and key not in unique_titles:
+            unique_titles[key] = re.sub(r"\s+", " ", raw_title)[:120]
+
+    items = list(unique_titles.items())
+    irrelevant_keys: set[str] = set()
+    warnings: list[str] = []
+
+    try:
+        chain = llm.structured(RelevanceScreen, config.MODEL_FAST, config.MODEL_SMART)
+    except Exception as exc:
+        logger.warning("screen_relevance setup failed; keeping all postings: %s", exc)
+        return {
+            "relevant": postings,
+            "warnings": [f"Relevance screen LLM setup failed ({type(exc).__name__}); kept all postings."],
+        }
+
+    sys_prompt = prompts.P3_SCREEN_RELEVANCE.format(role=role)
+    for start in range(0, len(items), _TITLE_SCREEN_CHUNK):
+        chunk = items[start : start + _TITLE_SCREEN_CHUNK]
+        ref_to_key = {idx: key for idx, (key, _display) in enumerate(chunk, 1)}
+        lines = [f"{idx}. {display}" for idx, (_key, display) in enumerate(chunk, 1)]
+        user_msg = "<titles>\n" + "\n".join(lines) + "\n</titles>"
+        try:
+            res: RelevanceScreen = chain.invoke(
+                [SystemMessage(content=sys_prompt), HumanMessage(content=user_msg)]
+            )
+            for ref in res.irrelevant_refs:
+                if ref in ref_to_key:
+                    irrelevant_keys.add(ref_to_key[ref])
+        except Exception as exc:
+            logger.warning("screen_relevance chunk failed; keeping chunk titles: %s", exc)
+            warnings.append(f"Relevance screen failed ({type(exc).__name__}); kept unscreened postings.")
+
+    relevant = [
+        p
+        for p in postings
+        if str(p.get("title") or "").strip().casefold() not in irrelevant_keys
+    ]
+    logger.info(
+        "Screened %d postings (%d unique titles) -> %d relevant (%d filtered)",
+        len(postings),
+        len(unique_titles),
+        len(relevant),
+        len(postings) - len(relevant),
+    )
+
+    update: dict[str, Any] = {"relevant": relevant}
+    if warnings:
+        update["warnings"] = warnings
+    return update
 
 
 def broaden(state: ScoutState) -> dict[str, Any]:
     """Advance broaden retry counter and set next-step broadening hint."""
-    next_retry = state.get("retries", 0) + 1
+    next_retry = int(state.get("retries", 0)) + 1
     if next_retry == 1:
-        hint = "Broaden step 1: expand max_days_old to 90 and drop seniority words from what."
+        hint = (
+            f"Broaden step 1: expand max_days_old from {config.ADZUNA_DEFAULT_MAX_DAYS_OLD} "
+            f"to {config.ADZUNA_BROADEN_MAX_DAYS_OLD} and drop seniority words from the query."
+        )
     else:
-        hint = "Broaden step 2: use title synonyms and widen location or use distance=50 km."
+        hint = (
+            f"Broaden step 2: add job title synonyms and widen the location "
+            f"(city -> region) or set distance={config.ADZUNA_BROADEN_DISTANCE_KM} km."
+        )
+    logger.info("Broadening search (retry=%d/%d): %s", next_retry, config.MAX_RETRIES, hint)
     return {"retries": next_retry, "broaden_hint": hint}
 
 
