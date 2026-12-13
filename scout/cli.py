@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from langgraph.store.sqlite import SqliteStore
 from langgraph.types import Command
 
 from scout import config
@@ -64,29 +65,33 @@ def run_cli(
     input_fn: Callable[[dict[str, Any]], Any] = _collect_cli_input,
 ) -> dict[str, Any]:
     """Run the compiled graph for a hiring request, handling interrupts until completion."""
-    app = build_graph()
-    thread_id = str(uuid.uuid4())
-    cfg: dict[str, Any] = {
-        "configurable": {"thread_id": thread_id},
-        "max_concurrency": config.MAX_CONCURRENCY,
-    }
-    initial_state = {
-        "request": {
-            "role": role,
-            "location": location,
-            "seniority": seniority,
-            "remote": remote,
-            "currency": currency,
-            "target": min(int(target), config.MAX_TARGET),
-        },
-        "auto_approve": auto_approve,
-    }
+    db_path = config.PREFS_DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with SqliteStore.from_conn_string(str(db_path)) as store:
+        store.setup()
+        app = build_graph(store=store)
+        thread_id = str(uuid.uuid4())
+        cfg: dict[str, Any] = {
+            "configurable": {"thread_id": thread_id},
+            "max_concurrency": config.MAX_CONCURRENCY,
+        }
+        initial_state = {
+            "request": {
+                "role": role,
+                "location": location,
+                "seniority": seniority,
+                "remote": remote,
+                "currency": currency,
+                "target": min(int(target), config.MAX_TARGET),
+            },
+            "auto_approve": auto_approve,
+        }
 
-    result = app.invoke(initial_state, cfg)
-    while "__interrupt__" in result:
-        payload = result["__interrupt__"][0].value
-        resume_value = input_fn(payload)
-        result = app.invoke(Command(resume=resume_value), cfg)
+        result = app.invoke(initial_state, cfg)
+        while "__interrupt__" in result:
+            payload = result["__interrupt__"][0].value
+            resume_value = input_fn(payload)
+            result = app.invoke(Command(resume=resume_value), cfg)
 
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)

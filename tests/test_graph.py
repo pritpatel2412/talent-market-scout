@@ -32,6 +32,12 @@ from scout.schemas import (
 )
 from scout.state import ScoutState
 
+
+@pytest.fixture(autouse=True)
+def _isolate_prefs_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "PREFS_DB_PATH", tmp_path / "prefs.db")
+
+
 ALL_SCHEMAS = [
     ClarifyDecision,
     RelevanceScreen,
@@ -1787,5 +1793,76 @@ def test_streamlit_ambiguous_sample_both_pauses(monkeypatch: pytest.MonkeyPatch)
     assert at.session_state["interrupt_payload"] is None
     assert at.session_state["result_state"]["searches_run"][0]["what"] == "Backend Engineer"
     assert any("Talent Market Brief: Software Engineer - Austin, Texas" in m.value for m in at.markdown)
+
+
+def test_memory_currency_preference_persists_across_threads_and_graphs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "shared_prefs.db"
+    monkeypatch.setattr(config, "PREFS_DB_PATH", db_path)
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, _messages):
+                if schema is ClarifyDecision:
+                    return ClarifyDecision(
+                        needs_clarification=False,
+                        questions=[],
+                        role="Data Analyst",
+                        location="Bangalore",
+                        country_code="in",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(
+                        items=[PostingSkills(ref=i, skills=["SQL"]) for i in range(1, 31)]
+                    )
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Bangalore Data Analyst brief converted cleanly.",
+                        suggested_job_title="Data Analyst",
+                        outlook_reason="30 postings analysed.",
+                    )
+                raise AssertionError(schema)
+
+        return _Chain()
+
+    postings = [
+        {
+            "id": f"mem-{i}",
+            "title": "Data Analyst",
+            "company": f"Co {i}",
+            "location": "Bangalore",
+            "description": "SQL",
+            "created": "2026-12-10T00:00:00Z",
+            "salary_min": 848_000 if i < 5 else None,
+            "salary_max": 1_696_000 if i < 5 else None,
+            "salary_is_predicted": "0",
+            "redirect_url": f"https://example.com/mem/{i}",
+        }
+        for i in range(30)
+    ]
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "c1", "name": "search_jobs", "args": {"what": "Data Analyst", "where": "Bangalore", "country": "in"}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: (postings, 100, "live"))
+
+    # Run 1 sets currency="USD"
+    run1 = cli.run_cli("Data Analyst", "Bangalore", currency="USD", auto_approve=True)
+    assert run1["brief"]["compensation"]["currency"] == "USD"
+
+    # Run 2 runs in a fresh thread & store handle without passing currency -> loads saved "USD"
+    run2 = cli.run_cli("Data Analyst", "Bangalore", currency=None, auto_approve=True)
+    assert run2["request"]["currency"] == "USD"
+    assert run2["brief"]["compensation"]["currency"] == "USD"
+    assert any("Applied saved currency preference 'USD'" in a for a in run2["brief"]["run_notes"]["assumptions"])
 
 

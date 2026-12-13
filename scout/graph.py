@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.store.base import BaseStore
+from langgraph.store.sqlite import SqliteStore
 from langgraph.types import RetryPolicy, Send
 
 from scout import config, nodes
@@ -51,8 +55,22 @@ def route_after_screen(state: ScoutState) -> str | list[Send]:
     ]
 
 
-def build_graph(checkpointer: BaseCheckpointSaver[Any] | None = None):
-    """Compile the Talent Market Scout StateGraph with a MemorySaver checkpointer."""
+def open_prefs_store(db_path: Path | str | None = None) -> SqliteStore:
+    """Open and initialise the persistent SQLite preferences store."""
+    path = Path(db_path) if db_path is not None else config.PREFS_DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+    store = SqliteStore(conn)
+    store.setup()
+    return store
+
+
+def build_graph(
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    store: BaseStore | None = None,
+    prefs_db_path: Path | str | None = None,
+):
+    """Compile the Talent Market Scout StateGraph with MemorySaver and SqliteStore."""
     builder = StateGraph(ScoutState)
 
     builder.add_node("intake", nodes.intake)
@@ -92,4 +110,5 @@ def build_graph(checkpointer: BaseCheckpointSaver[Any] | None = None):
     builder.add_edge("merge_analysis", "write_brief")
     builder.add_edge("write_brief", END)
 
-    return builder.compile(checkpointer=checkpointer or MemorySaver())
+    active_store = store if store is not None else open_prefs_store(prefs_db_path)
+    return builder.compile(checkpointer=checkpointer or MemorySaver(), store=active_store)

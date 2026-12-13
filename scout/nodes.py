@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.store.base import BaseStore
 from langgraph.types import interrupt
 
 from scout import adzuna, analytics, config, llm, prompts, render
@@ -17,8 +18,8 @@ from scout.state import ScoutState
 logger = logging.getLogger(__name__)
 
 
-def intake(state: ScoutState) -> dict[str, Any]:
-    """Validate incoming request parameters and reset per-run Adzuna budget."""
+def intake(state: ScoutState, *, store: BaseStore = None) -> dict[str, Any]:  # type: ignore[assignment]
+    """Validate incoming request parameters, reset Adzuna budget, and load/save currency pref."""
     adzuna.reset_run_state()
     req = dict(state.get("request", {}))
     role = str(req.get("role") or "").strip()
@@ -28,6 +29,21 @@ def intake(state: ScoutState) -> dict[str, Any]:
     currency_raw = req.get("currency")
     currency = str(currency_raw).strip().upper() if currency_raw else None
     target = max(1, min(int(req.get("target") or config.TARGET), config.MAX_TARGET))
+    assumptions: list[str] = []
+
+    if store is not None:
+        try:
+            if currency and currency in config.FX_PER_USD:
+                store.put(("prefs", "default"), "currency", {"currency": currency})
+            elif not currency:
+                item = store.get(("prefs", "default"), "currency")
+                if item and isinstance(item.value, dict):
+                    saved = str(item.value.get("currency") or "").strip().upper()
+                    if saved and saved in config.FX_PER_USD:
+                        currency = saved
+                        assumptions.append(f"Applied saved currency preference '{saved}' from store.")
+        except Exception as exc:
+            logger.warning("Preferences store access failed: %s", exc)
 
     normalized_req = {
         "role": role,
@@ -37,11 +53,14 @@ def intake(state: ScoutState) -> dict[str, Any]:
         "currency": currency,
         "target": target,
     }
-    return {
+    update: dict[str, Any] = {
         "request": normalized_req,
         "clarify_rounds": int(state.get("clarify_rounds", 0)),
         "retries": int(state.get("retries", 0)),
     }
+    if assumptions:
+        update["assumptions"] = assumptions
+    return update
 
 
 def _build_assess_user_prompt(
