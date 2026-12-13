@@ -33,8 +33,19 @@ def _collect_cli_input(payload: dict[str, Any]) -> Any:
         print(json.dumps(searches, indent=2))
         choice = input("Approve plan? [Y/e(dit)]: ").strip().lower()
         if choice.startswith("e"):
-            edited_raw = input("Paste replacement JSON list of searches: ").strip()
-            return {"action": "edit", "searches": json.loads(edited_raw)}
+            while True:
+                edited_raw = input("Paste replacement JSON list (or object) of searches: ").strip()
+                try:
+                    parsed = json.loads(edited_raw)
+                except json.JSONDecodeError as exc:
+                    print(f"  Invalid JSON ({exc}); try again.")
+                    continue
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if not isinstance(parsed, list) or not parsed:
+                    print("  Provide a non-empty JSON list of search objects.")
+                    continue
+                return {"action": "edit", "searches": parsed}
         return {"action": "approve"}
 
     return input(f"\nResume ({kind}): ").strip()

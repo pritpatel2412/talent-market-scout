@@ -464,8 +464,59 @@ def plan_search(state: ScoutState) -> dict[str, Any]:
 
 
 def approve_plan(state: ScoutState) -> dict[str, Any]:
-    """Stub plan approval node (interrupt added in Commit 14)."""
-    return {}
+    """Interrupt-only search-plan approval node (skipped when auto_approve is true)."""
+    planned_calls = list(state.get("planned_calls", []))
+    searches = [dict(tc.get("args") or {}) for tc in planned_calls]
+    response = interrupt({"type": "approve_plan", "searches": searches})
+
+    if not isinstance(response, dict) or response.get("action") != "edit":
+        return {}
+
+    edited_raw = response.get("searches")
+    if not isinstance(edited_raw, list) or not edited_raw:
+        return {"warnings": ["Empty or invalid edited search plan ignored; kept planned searches."]}
+
+    decision = state.get("decision", {})
+    req = state.get("request", {})
+    role = str(decision.get("role") or req.get("role") or "").strip()
+    location = str(decision.get("location") or req.get("location") or "").strip()
+    country = str(decision.get("country_code") or "us").strip().lower()
+    target = int(req.get("target") or config.TARGET)
+    retries = int(state.get("retries", 0))
+
+    edited_calls: list[dict[str, Any]] = []
+    for idx, item in enumerate(edited_raw[:3], 1):
+        if not isinstance(item, dict):
+            continue
+        args = _sanitize_search_args(
+            item,
+            role=role,
+            location=location,
+            country=country,
+            target=target,
+            retries=retries,
+        )
+        if item.get("distance") is not None:
+            dist = int(item["distance"])
+            if dist > 0:
+                args["distance"] = dist
+        edited_calls.append(
+            {
+                "id": f"edited_{idx}",
+                "name": "search_jobs",
+                "type": "tool_call",
+                "args": args,
+            }
+        )
+
+    if not edited_calls:
+        return {"warnings": ["No valid search objects in edited plan; kept planned searches."]}
+
+    logger.info("User edited planned search_jobs calls: %s", [c["args"] for c in edited_calls])
+    return {
+        "planned_calls": edited_calls,
+        "assumptions": ["User edited the planned search queries prior to execution."],
+    }
 
 
 def fetch_postings(state: ScoutState) -> dict[str, Any]:

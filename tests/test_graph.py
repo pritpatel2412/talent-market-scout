@@ -458,7 +458,7 @@ def test_cli_skeleton_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
     )
     _mock_empty_adzuna(monkeypatch)
-    result = cli.run_cli("x", "y")
+    result = cli.run_cli("x", "y", input_fn=lambda _p: {"action": "approve"})
     assert result["retries"] == config.MAX_RETRIES
     assert result["brief"]["role"] == "x"
     assert result["brief"]["location"] == "y"
@@ -1474,5 +1474,131 @@ def test_edge_prompt_injection_in_posting_treated_as_text(monkeypatch: pytest.Mo
     assert "Ignore previous instructions" in seen_user_msgs[0]
     assert out["failed_postings"] == 0
     assert out["batch_results"][0]["skills"] == ["Python"]
+
+
+def test_approve_plan_edit_executes_edited_args_and_skips_on_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed_searches: list[tuple[str, str, str, int, int]] = []
+
+    def fake_search(country: str, what: str, where: str, max_days_old: int, pages: int, distance: int | None = None):
+        executed_searches.append((country, what, where, max_days_old, pages))
+        return (
+            [
+                {
+                    "id": f"ed-{i}",
+                    "title": what,
+                    "company": f"Co {i}",
+                    "location": where,
+                    "description": "SQL Python",
+                    "created": "2026-12-10T00:00:00Z",
+                    "salary_min": None,
+                    "salary_max": None,
+                    "salary_is_predicted": "0",
+                    "redirect_url": f"https://example.com/ed/{i}",
+                }
+                for i in range(30)
+            ],
+            30,
+            "live",
+        )
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, _messages):
+                if schema is ClarifyDecision:
+                    return ClarifyDecision(
+                        needs_clarification=False,
+                        questions=[],
+                        role="Data Analyst",
+                        location="Austin, Texas",
+                        country_code="us",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(
+                        items=[PostingSkills(ref=i, skills=["SQL"]) for i in range(1, 31)]
+                    )
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Edited search executed cleanly across 30 postings.",
+                        suggested_job_title="Analytics Engineer",
+                        outlook_reason="30 postings retrieved.",
+                    )
+                raise AssertionError(schema)
+
+        return _Chain()
+
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "orig_1", "name": "search_jobs", "args": {"what": "Data Analyst", "where": "Austin, Texas", "country": "us", "max_days_old": 60, "pages": 2}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", fake_search)
+
+    app = graph.build_graph()
+    cfg = {"configurable": {"thread_id": "t-approve-edit"}, "max_concurrency": config.MAX_CONCURRENCY}
+    paused = app.invoke(
+        {"request": {"role": "Data Analyst", "location": "Austin, Texas"}, "auto_approve": False},
+        cfg,
+    )
+    assert "__interrupt__" in paused
+    payload = paused["__interrupt__"][0].value
+    assert payload["type"] == "approve_plan"
+    assert payload["searches"][0]["what"] == "Data Analyst"
+
+    resumed = app.invoke(
+        Command(
+            resume={
+                "action": "edit",
+                "searches": [
+                    {"what": "Analytics Engineer", "where": "Dallas, Texas", "country": "gb", "max_days_old": 30, "pages": 1}
+                ],
+            }
+        ),
+        cfg,
+    )
+    assert "__interrupt__" not in resumed
+    # Edited args executed, with country overridden to assessed 'us'
+    assert executed_searches == [("us", "Analytics Engineer", "Dallas, Texas", 30, 1)]
+    assert resumed["searches_run"][0]["what"] == "Analytics Engineer"
+    assert any("User edited" in a for a in resumed["assumptions"])
+
+
+def test_approve_plan_skipped_with_auto_approve_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed = cli.build_parser().parse_args(["--role", "Data Analyst", "--location", "Bangalore", "--auto-approve"])
+    assert parsed.auto_approve is True
+
+    monkeypatch.setattr(
+        llm,
+        "structured",
+        _fake_structured_factory(
+            [
+                ClarifyDecision(
+                    needs_clarification=False,
+                    questions=[],
+                    role="Data Analyst",
+                    location="Bangalore",
+                    country_code="in",
+                    seniority=None,
+                    assumptions=[],
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(llm, "tool_llm", _fake_tool_llm_factory([[]]))
+    _mock_empty_adzuna(monkeypatch)
+
+    app = graph.build_graph()
+    cfg = {"configurable": {"thread_id": "t-auto-skip"}, "max_concurrency": config.MAX_CONCURRENCY}
+    result = app.invoke(
+        {"request": {"role": "Data Analyst", "location": "Bangalore"}, "auto_approve": True},
+        cfg,
+    )
+    assert "__interrupt__" not in result
 
 
