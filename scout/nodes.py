@@ -516,6 +516,11 @@ def fetch_postings(state: ScoutState) -> dict[str, Any]:
             }
         )
         if note and note != "live" and not note.startswith("cache hits:"):
+            is_auth_err = note.startswith("Adzuna authentication failed") or note.startswith("Missing ADZUNA_APP_ID")
+            if is_auth_err:
+                warnings.append(note)
+                newly_fetched.extend(postings)
+                break
             warnings.append(f"Adzuna ({args.get('what', '')} / {args.get('where', '')}): {note}")
 
         newly_fetched.extend(postings)

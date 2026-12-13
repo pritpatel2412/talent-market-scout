@@ -37,7 +37,11 @@ def route_after_plan(state: ScoutState) -> str:
 def route_after_screen(state: ScoutState) -> str | list[Send]:
     """Broaden if too few relevant postings remain, else fan out batches or skip to merge."""
     relevant = state.get("relevant", [])
-    if len(relevant) < config.MIN_RELEVANT and state.get("retries", 0) < config.MAX_RETRIES:
+    auth_failed = any(
+        "authentication failed" in w.lower() or "missing adzuna_app_id" in w.lower()
+        for w in state.get("warnings", [])
+    )
+    if not auth_failed and len(relevant) < config.MIN_RELEVANT and state.get("retries", 0) < config.MAX_RETRIES:
         return "broaden"
     if not relevant:
         return "merge_analysis"
