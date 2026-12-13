@@ -8,7 +8,16 @@ from datetime import datetime, timezone
 import pytest
 
 from scout import config
-from scout.analytics import dedupe, demand, salary
+from scout.analytics import (
+    build_insights,
+    confidence,
+    dedupe,
+    demand,
+    normalise_skill,
+    outlook,
+    salary,
+    skills,
+)
 
 
 def test_dedupe_by_id_and_repost_tuple() -> None:
@@ -198,3 +207,107 @@ def test_salary_fx_conversion_and_unknown_currency_warning() -> None:
     assert unknown["currency"] == "INR"
     assert unknown["warnings"]
     assert "Unknown target currency 'XYZ'" in unknown["warnings"][0]
+
+
+def test_skills_normalisation_once_per_posting_and_top10() -> None:
+    assert normalise_skill("postgres") == "PostgreSQL"
+    assert normalise_skill("Amazon Web Services") == "AWS"
+    assert normalise_skill("MS-Excel") == "Excel"
+    assert normalise_skill("k8s") == "Kubernetes"
+    assert normalise_skill("PowerBI") == "Power BI"
+    assert normalise_skill("js") == "JavaScript"
+    assert normalise_skill("ts") == "TypeScript"
+    assert normalise_skill("node") == "Node.js"
+    assert normalise_skill("ml") == "Machine Learning"
+
+    batch_results = [
+        # postgres + PostgreSQL in one posting must count only once
+        {"posting_id": "1", "skills": ["postgres", "PostgreSQL", "Python", "Alteryx"]},
+        {"posting_id": "2", "skills": ["Python", "alteryx", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"]},
+    ]
+    res = skills(batch_results, postings_analysed=2)
+    assert res["postings_analysed"] == 2
+    assert len(res["top_skills"]) == 10
+    top_map = {item["name"]: item for item in res["top_skills"]}
+    assert top_map["PostgreSQL"] == {"name": "PostgreSQL", "count": 1, "share": 0.5}
+    assert top_map["Python"] == {"name": "Python", "count": 2, "share": 1.0}
+    assert top_map["Alteryx"] == {"name": "Alteryx", "count": 2, "share": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("n_analysed", "n_disclosed", "disclosure_share", "broadened", "expected"),
+    [
+        # Threshold boundary 19 / 20 / 49 / 50 (not broadened); skills capped at Medium
+        (19, 9, 0.25, False, {"demand": "Low", "compensation": "Low", "skills": "Low"}),
+        (20, 10, 0.20, False, {"demand": "Medium", "compensation": "Medium", "skills": "Medium"}),
+        (49, 29, 0.50, False, {"demand": "Medium", "compensation": "Medium", "skills": "Medium"}),
+        (50, 30, 0.24, False, {"demand": "High", "compensation": "Medium", "skills": "Medium"}),
+        (50, 30, 0.25, False, {"demand": "High", "compensation": "High", "skills": "Medium"}),
+        # Broadened drops every tag one level (not below Low)
+        (19, 9, 0.10, True, {"demand": "Low", "compensation": "Low", "skills": "Low"}),
+        (20, 10, 0.20, True, {"demand": "Low", "compensation": "Low", "skills": "Low"}),
+        (49, 29, 0.50, True, {"demand": "Low", "compensation": "Low", "skills": "Low"}),
+        (50, 30, 0.25, True, {"demand": "Medium", "compensation": "Medium", "skills": "Low"}),
+    ],
+)
+def test_confidence_thresholds_table(
+    n_analysed: int,
+    n_disclosed: int,
+    disclosure_share: float,
+    broadened: bool,
+    expected: dict[str, str],
+) -> None:
+    assert confidence(n_analysed, n_disclosed, disclosure_share, broadened) == expected
+
+
+@pytest.mark.parametrize(
+    ("total_matches", "share_older_30d", "reposts", "postings_count", "role", "relevant_count", "expected_score", "expected_label"),
+    [
+        (50, 0.10, 1, 50, "Data Analyst", 20, 0, "Favourable"),
+        (200, 0.10, 1, 50, "Data Analyst", 20, 1, "Competitive"),
+        (1001, 0.10, 1, 50, "Data Analyst", 20, 2, "Competitive"),
+        (200, 0.40, 1, 50, "Senior Data Analyst", 20, 3, "Hard to fill"),
+        (1500, 0.45, 8, 50, "Data Analyst", 20, 4, "Hard to fill"),
+        (1500, 0.45, 10, 50, "Principal Engineer", 20, 5, "Hard to fill"),
+        (0, 0.0, 0, 0, "Data Analyst", 0, None, "Hard to fill"),
+    ],
+)
+def test_outlook_scores_table(
+    total_matches: int,
+    share_older_30d: float,
+    reposts: int,
+    postings_count: int,
+    role: str,
+    relevant_count: int,
+    expected_score: int | None,
+    expected_label: str,
+) -> None:
+    res = outlook(total_matches, share_older_30d, reposts, postings_count, role, relevant_count)
+    assert res["score"] == expected_score
+    assert res["label"] == expected_label
+    if relevant_count == 0:
+        assert "insufficient" in res["reason"].lower()
+
+
+def test_build_insights_caps_evidence_urls_at_5() -> None:
+    relevant = [
+        {
+            "id": str(i),
+            "title": "Data Analyst",
+            "company": "Acme",
+            "created": "2026-12-10T00:00:00Z",
+            "salary_min": 90000,
+            "salary_max": 110000,
+            "salary_is_predicted": "0",
+            "redirect_url": f"https://example.com/{i}",
+        }
+        for i in range(8)
+    ]
+    d = demand(relevant, 500)
+    s = salary(relevant, "us")
+    sk = skills([{"posting_id": str(i), "skills": ["Python"]} for i in range(8)], 8)
+    c = confidence(8, s["n_disclosed"], s["disclosure_share"], False)
+    insights = build_insights(d, s, sk, c, relevant, [{"posting_id": str(i), "skills": ["Python"]} for i in range(8)])
+    assert len(insights) == 3
+    for ins in insights:
+        assert len(ins["evidence_urls"]) <= 5

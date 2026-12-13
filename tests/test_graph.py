@@ -1030,6 +1030,14 @@ def test_analyse_batch_fan_out_250_postings_13_batches_with_one_failure(monkeypa
     }
     assert seen_pairs == expected_pairs
 
+    stats = result["stats"]
+    assert stats["postings_analysed"] == 230
+    assert stats["failed_postings"] == 20
+    assert stats["confidence"] == {"demand": "High", "compensation": "Medium", "skills": "Medium"}
+    assert stats["outlook"]["label"] in ("Favourable", "Competitive", "Hard to fill")
+    assert len(stats["insights"]) == 3
+    assert stats["skills"]["top_skills"][0]["name"] == "Python"
+
 
 def test_analyse_batch_drops_unknown_refs_and_splits_on_413(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = {"n": 0}

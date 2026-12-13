@@ -710,8 +710,81 @@ def analyse_batch(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def merge_analysis(state: ScoutState) -> dict[str, Any]:
-    """Stub deterministic analytics merge node."""
-    return {"stats": {"postings_analysed": len(state.get("relevant", []))}}
+    """Combine parallel batch skill extractions with deterministic market analytics."""
+    relevant = list(state.get("relevant", []))
+    postings = list(state.get("postings", []))
+    batch_results = list(state.get("batch_results", []))
+    failed_postings = int(state.get("failed_postings", 0))
+    total_matches = int(state.get("total_matches", 0))
+    reposts = int(state.get("reposts", 0))
+    retries = int(state.get("retries", 0))
+
+    decision = state.get("decision", {})
+    req = state.get("request", {})
+    country_code = str(decision.get("country_code") or "us").strip().lower()
+    target_currency = req.get("currency")
+    role_text = " ".join(
+        part
+        for part in (
+            str(decision.get("role") or req.get("role") or "").strip(),
+            str(decision.get("seniority") or req.get("seniority") or "").strip(),
+        )
+        if part
+    )
+
+    postings_analysed = len(batch_results)
+    broadened = retries > 0
+
+    demand_stats = analytics.demand(relevant, total_matches)
+    salary_stats = analytics.salary(relevant, country_code, target_currency=target_currency)
+    skills_stats = analytics.skills(batch_results, postings_analysed)
+    conf = analytics.confidence(
+        n_analysed=postings_analysed,
+        n_disclosed=int(salary_stats["n_disclosed"]),
+        disclosure_share=float(salary_stats["disclosure_share"]),
+        broadened=broadened,
+    )
+    outlook_stats = analytics.outlook(
+        total_matches=total_matches,
+        share_older_30d=float(demand_stats["share_older_30d"]),
+        reposts=reposts,
+        postings_count=len(postings) or len(relevant),
+        role=role_text,
+        relevant_count=len(relevant),
+    )
+    insights = analytics.build_insights(
+        demand_stats,
+        salary_stats,
+        skills_stats,
+        conf,
+        relevant,
+        batch_results,
+    )
+
+    demand_stats["confidence"] = conf["demand"]
+    salary_stats["confidence"] = conf["compensation"]
+    skills_stats["confidence"] = conf["skills"]
+
+    stats = {
+        "demand": demand_stats,
+        "compensation": salary_stats,
+        "skills": skills_stats,
+        "confidence": conf,
+        "outlook": outlook_stats,
+        "insights": insights,
+        "postings_analysed": postings_analysed,
+        "failed_postings": failed_postings,
+        "broadened": broadened,
+    }
+
+    update: dict[str, Any] = {"stats": stats}
+    salary_assumptions = list(salary_stats.get("assumptions") or [])
+    salary_warnings = list(salary_stats.get("warnings") or [])
+    if salary_assumptions:
+        update["assumptions"] = salary_assumptions
+    if salary_warnings:
+        update["warnings"] = salary_warnings
+    return update
 
 
 def write_brief(state: ScoutState) -> dict[str, Any]:

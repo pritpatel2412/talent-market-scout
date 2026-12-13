@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from scout import config
-from scout.schemas import SalaryBand
+from scout.schemas import Insight, Outlook, SalaryBand
 
 _HOURLY_RE = re.compile(
     r"(?:\bper\s*hour\b|/hr\b|\ban\s*hour\b|\bhourly\s*(?:rate|pay|wage)\b|\bp\.?h\.?\b)",
@@ -286,3 +286,276 @@ def salary(
         "assumptions": assumptions,
         "warnings": warnings,
     }
+
+
+def normalise_skill(raw: str) -> str:
+    """Normalise a raw skill string using casefolding, punctuation stripping, and SKILL_ALIASES."""
+    cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not cleaned:
+        return ""
+    lower = cleaned.casefold()
+    compact = re.sub(r"[\s._-]+", "", lower)
+    alnum = re.sub(r"[^\w\s]", "", lower).replace(" ", "")
+
+    for key in (lower, compact, alnum):
+        if key in config.SKILL_ALIASES:
+            return config.SKILL_ALIASES[key]
+    return cleaned
+
+
+def skills(
+    batch_results: list[dict[str, Any]],
+    postings_analysed: int | None = None,
+) -> dict[str, Any]:
+    """Count each canonical skill at most once per posting and keep top 10."""
+    n_analysed = len(batch_results) if postings_analysed is None else int(postings_analysed)
+    counts: Counter[str] = Counter()
+    display_names: dict[str, str] = {}
+
+    for item in batch_results:
+        per_posting: set[str] = set()
+        for raw_skill in item.get("skills") or []:
+            canon = normalise_skill(str(raw_skill))
+            if not canon:
+                continue
+            group_key = canon.casefold()
+            if group_key not in display_names or (
+                display_names[group_key].islower() and not canon.islower()
+            ):
+                display_names[group_key] = canon
+            per_posting.add(group_key)
+        for group_key in per_posting:
+            counts[group_key] += 1
+
+    top_skills = [
+        {
+            "name": display_names[group_key],
+            "count": count,
+            "share": round(count / n_analysed, 4) if n_analysed > 0 else 0.0,
+        }
+        for group_key, count in sorted(
+            counts.items(),
+            key=lambda kv: (-kv[1], display_names[kv[0]].casefold()),
+        )[: config.TOP_SKILLS_LIMIT]
+    ]
+
+    return {
+        "postings_analysed": n_analysed,
+        "top_skills": top_skills,
+        "unique_skills_found": len(counts),
+        "snippet_caveat": "Skills are extracted from 500-char Adzuna snippets and likely under-count posting requirements.",
+    }
+
+
+def _downgrade_confidence(level: str) -> str:
+    if level == "High":
+        return "Medium"
+    if level == "Medium":
+        return "Low"
+    return "Low"
+
+
+def confidence(
+    n_analysed: int,
+    n_disclosed: int,
+    disclosure_share: float,
+    broadened: bool,
+) -> dict[str, str]:
+    """Compute deterministic confidence tags for demand, compensation, and skills."""
+    if n_analysed >= config.CONF_HIGH_N:
+        demand_conf = "High"
+    elif n_analysed >= config.CONF_MED_N:
+        demand_conf = "Medium"
+    else:
+        demand_conf = "Low"
+
+    # Skills are capped at Medium because Adzuna descriptions are 500-char snippets.
+    skills_conf = "Medium" if demand_conf == "High" else demand_conf
+
+    if n_disclosed >= config.CONF_PAY_HIGH_N and disclosure_share >= config.CONF_PAY_HIGH_SHARE:
+        pay_conf = "High"
+    elif n_disclosed >= config.CONF_PAY_MED_N:
+        pay_conf = "Medium"
+    else:
+        pay_conf = "Low"
+
+    if broadened:
+        demand_conf = _downgrade_confidence(demand_conf)
+        skills_conf = _downgrade_confidence(skills_conf)
+        pay_conf = _downgrade_confidence(pay_conf)
+
+    return {
+        "demand": demand_conf,
+        "compensation": pay_conf,
+        "skills": skills_conf,
+    }
+
+
+def outlook(
+    total_matches: int,
+    share_older_30d: float,
+    reposts: int,
+    postings_count: int,
+    role: str,
+    relevant_count: int,
+) -> dict[str, Any]:
+    """Compute demand-side hiring outlook label and score breakdown."""
+    if relevant_count <= 0:
+        model = Outlook(
+            label="Hard to fill",
+            reason=(
+                "Data is insufficient: 0 relevant postings remained after broaden retries "
+                "(demand-side proxy only; no talent-supply data)."
+            ),
+        )
+        return {**model.model_dump(), "score": None, "factors": ["insufficient_data"]}
+
+    score = 0
+    factors: list[str] = []
+
+    if total_matches > config.OUTLOOK_TOTAL_HIGH:
+        score += 2
+        factors.append(f"high total matches ({total_matches} > {config.OUTLOOK_TOTAL_HIGH}): +2")
+    elif total_matches >= config.OUTLOOK_TOTAL_MED:
+        score += 1
+        factors.append(f"moderate total matches ({total_matches} >= {config.OUTLOOK_TOTAL_MED}): +1")
+
+    if share_older_30d >= config.OUTLOOK_OLD_SHARE:
+        score += 1
+        factors.append(f"aging postings >= 40% older than 30d ({share_older_30d * 100:.0f}%): +1")
+
+    repost_share = (reposts / postings_count) if postings_count > 0 else 0.0
+    if repost_share >= config.OUTLOOK_REPOST_SHARE:
+        score += 1
+        factors.append(f"high repost ratio ({repost_share * 100:.0f}% >= 15%): +1")
+
+    senior_pattern = r"\b(?:" + "|".join(re.escape(k) for k in config.SENIORITY_KEYWORDS) + r")\b"
+    if re.search(senior_pattern, role or "", re.IGNORECASE):
+        score += 1
+        factors.append("senior/lead/principal role seniority: +1")
+
+    if score >= config.OUTLOOK_HARD_SCORE:
+        label = "Hard to fill"
+    elif score >= config.OUTLOOK_COMP_SCORE:
+        label = "Competitive"
+    else:
+        label = "Favourable"
+
+    factor_text = "; ".join(factors) if factors else "low volume, fresh postings, low reposts"
+    reason = f"Demand-side proxy score {score}: {factor_text} (no talent-supply data)."
+    model = Outlook(label=label, reason=reason)
+    return {**model.model_dump(), "score": score, "factors": factors}
+
+
+def _collect_urls(postings: list[dict[str, Any]]) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for p in postings:
+        url = str(p.get("redirect_url") or "").strip()
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+            if len(urls) >= config.MAX_EVIDENCE_URLS:
+                break
+    return urls
+
+
+def build_insights(
+    demand_stats: dict[str, Any],
+    salary_stats: dict[str, Any],
+    skills_stats: dict[str, Any],
+    conf: dict[str, str],
+    relevant: list[dict[str, Any]],
+    batch_results: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build deterministic Insight records with up to 5 evidence redirect_urls each."""
+    rel_count = int(demand_stats.get("relevant_count", 0))
+    total_matches = int(demand_stats.get("total_matches", 0))
+    share_30d = float(demand_stats.get("share_30d", 0.0))
+    median_age = demand_stats.get("median_age_days")
+
+    if rel_count == 0:
+        demand_finding = (
+            f"0 relevant postings found after broaden retries (Adzuna reported {total_matches} raw matches)."
+        )
+    else:
+        age_part = f"median age {median_age} days" if median_age is not None else "posting ages unavailable"
+        demand_finding = (
+            f"{rel_count} relevant postings screened (from {total_matches} Adzuna query matches); "
+            f"{share_30d * 100:.0f}% posted within 30 days ({age_part})."
+        )
+    demand_urls = _collect_urls(relevant)
+
+    n_disclosed = int(salary_stats.get("n_disclosed", 0))
+    disclosure_share = float(salary_stats.get("disclosure_share", 0.0))
+    band = salary_stats.get("band")
+    if not band:
+        pay_finding = (
+            f"Not enough disclosed pay data ({n_disclosed} of {rel_count} relevant postings disclosed "
+            "non-predicted salary; predicted pay excluded)."
+        )
+    elif band.get("p25") is None:
+        pay_finding = (
+            f"Median disclosed annual pay is {band['median']:,.0f} {band['currency']}/year across "
+            f"{n_disclosed} postings ({disclosure_share * 100:.0f}% disclosure; quartiles require >=4 disclosures)."
+        )
+    else:
+        pay_finding = (
+            f"Disclosed annual pay spans {band['p25']:,.0f}-{band['p75']:,.0f} {band['currency']}/year "
+            f"(median {band['median']:,.0f}) across {n_disclosed} postings "
+            f"({disclosure_share * 100:.0f}% disclosure; predicted pay excluded)."
+        )
+    disclosed_postings = [
+        p
+        for p in relevant
+        if str(p.get("salary_is_predicted", "0")).strip() == "0"
+        and (_to_pos_float(p.get("salary_min")) is not None or _to_pos_float(p.get("salary_max")) is not None)
+    ]
+    pay_urls = _collect_urls(disclosed_postings)
+
+    n_analysed = int(skills_stats.get("postings_analysed", 0))
+    top_skills = list(skills_stats.get("top_skills") or [])
+    if not top_skills:
+        skills_finding = (
+            f"No explicit skills extracted across {n_analysed} analysed postings (500-char snippets)."
+        )
+    else:
+        top_str = ", ".join(
+            f"{s['name']} ({s['count']}/{n_analysed}, {s['share'] * 100:.0f}%)"
+            for s in top_skills[:5]
+        )
+        skills_finding = (
+            f"Top requested skills across {n_analysed} analysed postings (500-char snippets): {top_str}."
+        )
+
+    matched_ids = {
+        str(item.get("posting_id") or "")
+        for item in (batch_results or [])
+        if item.get("skills")
+    }
+    skill_postings = [p for p in relevant if str(p.get("id") or "") in matched_ids] or relevant
+    skill_urls = _collect_urls(skill_postings)
+
+    return [
+        Insight(
+            dimension="demand",
+            finding=demand_finding,
+            confidence=conf["demand"],
+            n_postings=n_analysed if n_analysed > 0 else rel_count,
+            evidence_urls=demand_urls,
+        ).model_dump(),
+        Insight(
+            dimension="compensation",
+            finding=pay_finding,
+            confidence=conf["compensation"],
+            n_postings=n_disclosed,
+            evidence_urls=pay_urls,
+        ).model_dump(),
+        Insight(
+            dimension="skills",
+            finding=skills_finding,
+            confidence=conf["skills"],
+            n_postings=n_analysed,
+            evidence_urls=skill_urls,
+        ).model_dump(),
+    ]
