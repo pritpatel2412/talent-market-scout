@@ -1,0 +1,221 @@
+{
+  "role": "Data Analyst",
+  "location": "Bangalore",
+  "generated_at": "2026-12-13T11:31:55+00:00",
+  "summary": "Screened 19 relevant postings for Data Analyst in Bangalore (from 293 Adzuna matches; Low demand confidence). Disclosed annual pay has a median of 1,450,000 INR across 1 disclosed postings (Low confidence). Overall demand-side outlook is Competitive.",
+  "demand": {
+    "relevant_count": 19,
+    "total_matches": 293,
+    "share_7d": 0.6842,
+    "share_30d": 1.0,
+    "share_older_30d": 0.0,
+    "median_age_days": 3.6,
+    "top_employers": [
+      {
+        "name": "7-Eleven Global Solution Center \u2013 India",
+        "count": 1
+      },
+      {
+        "name": "Cisco",
+        "count": 1
+      },
+      {
+        "name": "Danaher Corporation",
+        "count": 1
+      },
+      {
+        "name": "Epsilon",
+        "count": 1
+      },
+      {
+        "name": "Eurofins GSC IT DC",
+        "count": 1
+      }
+    ],
+    "employer_note": "Top employers may include staffing agencies or aggregators.",
+    "confidence": "Low"
+  },
+  "compensation": {
+    "band": {
+      "currency": "INR",
+      "period": "year",
+      "p25": null,
+      "median": 1450000.0,
+      "p75": null
+    },
+    "currency": "INR",
+    "local_currency": "INR",
+    "n_disclosed": 1,
+    "disclosure_share": 0.0526,
+    "outliers_dropped": 0,
+    "annualised_count": 0,
+    "period_counts": {
+      "annual": 1
+    },
+    "fx_rate": null,
+    "fx_date": null,
+    "note": "median only (n=1 disclosed; quartiles require n>=4)",
+    "assumptions": [],
+    "warnings": [],
+    "confidence": "Low"
+  },
+  "skills": {
+    "postings_analysed": 19,
+    "top_skills": [
+      {
+        "name": "SQL",
+        "count": 2,
+        "share": 0.1053
+      },
+      {
+        "name": "Automation",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "cloud platforms",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "Credit Risk",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "data engineering",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "data modelling",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "PL/SQL",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "Power BI",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "PySpark",
+        "count": 1,
+        "share": 0.0526
+      },
+      {
+        "name": "Python",
+        "count": 1,
+        "share": 0.0526
+      }
+    ],
+    "unique_skills_found": 12,
+    "snippet_caveat": "Skills are extracted from 500-char Adzuna snippets and likely under-count posting requirements.",
+    "confidence": "Low"
+  },
+  "insights": [
+    {
+      "dimension": "demand",
+      "finding": "19 relevant postings screened (from 293 Adzuna query matches); 100% posted within 30 days (median age 3.6 days).",
+      "confidence": "Low",
+      "n_postings": 19,
+      "evidence_urls": [
+        "https://www.adzuna.in/details/6002220974?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.in/details/6002218969?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.in/details/6001429083?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.in/details/6000814523?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.in/details/6000805333?utm_medium=api&utm_source=4a7892e4"
+      ]
+    },
+    {
+      "dimension": "compensation",
+      "finding": "Median disclosed annual pay is 1,450,000 INR/year across 1 postings (5% disclosure; quartiles require >=4 disclosures).",
+      "confidence": "Low",
+      "n_postings": 1,
+      "evidence_urls": [
+        "https://www.adzuna.in/details/5997996462?utm_medium=api&utm_source=4a7892e4"
+      ]
+    },
+    {
+      "dimension": "skills",
+      "finding": "Top requested skills across 19 analysed postings (500-char snippets): SQL (2/19, 11%), Automation (1/19, 5%), cloud platforms (1/19, 5%), Credit Risk (1/19, 5%), data engineering (1/19, 5%).",
+      "confidence": "Low",
+      "n_postings": 19,
+      "evidence_urls": [
+        "https://www.adzuna.in/details/6000805227?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.in/details/5996767200?utm_medium=api&utm_source=4a7892e4"
+      ]
+    }
+  ],
+  "recommendations": {
+    "job_title": "Data Analyst",
+    "salary_band": {
+      "currency": "INR",
+      "period": "year",
+      "p25": null,
+      "median": 1450000.0,
+      "p75": null
+    },
+    "lead_skills": [
+      "SQL",
+      "Automation",
+      "cloud platforms",
+      "Credit Risk",
+      "data engineering"
+    ]
+  },
+  "outlook": {
+    "label": "Competitive",
+    "reason": "Demand is moderate with 293 total matches, supporting a Competitive outlook."
+  },
+  "run_notes": {
+    "qa": [],
+    "searches_run": [
+      {
+        "what": "Data Analyst",
+        "where": "Bangalore",
+        "country": "in",
+        "max_days_old": 60,
+        "pages": 2,
+        "returned": 100,
+        "total": 293,
+        "note": "cache hits: 2"
+      },
+      {
+        "what": "Data Analyst",
+        "where": "Bangalore",
+        "country": "in",
+        "max_days_old": 90,
+        "pages": 2,
+        "returned": 100,
+        "total": 369,
+        "note": "cache hits: 2"
+      },
+      {
+        "what": "Data Analyst",
+        "where": "Bangalore",
+        "country": "in",
+        "max_days_old": 90,
+        "pages": 2,
+        "distance": 50,
+        "returned": 100,
+        "total": 369,
+        "note": "cache hits: 2"
+      }
+    ],
+    "broaden_retries": 2,
+    "postings_fetched": 300,
+    "duplicates_removed": 197,
+    "relevant_postings": 19,
+    "postings_analysed": 19,
+    "assumptions": [],
+    "warnings": [
+      "number_guard replaced brief.summary (unverified numbers: 10)."
+    ]
+  },
+  "attribution": "Jobs by Adzuna (https://www.adzuna.com)"
+}

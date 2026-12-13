@@ -1,0 +1,182 @@
+{
+  "role": "Software Engineer",
+  "location": "Austin, Texas",
+  "generated_at": "2026-12-13T11:34:31+00:00",
+  "summary": "In Austin, Texas there are 18 recent Software Engineer postings, with a high demand signal of 1,579 total matches and a median posting age of 1.4 days. Median annual pay for disclosed salaries is $169,000, with the 25th percentile at $146,250 and the 75th percentile at $190,350. Top employers include Visa, SpaceX, Actalent, Amazon, and APEX Fintech Services.",
+  "demand": {
+    "relevant_count": 18,
+    "total_matches": 1579,
+    "share_7d": 1.0,
+    "share_30d": 1.0,
+    "share_older_30d": 0.0,
+    "median_age_days": 1.4,
+    "top_employers": [
+      {
+        "name": "Visa",
+        "count": 3
+      },
+      {
+        "name": "SpaceX",
+        "count": 2
+      },
+      {
+        "name": "Actalent",
+        "count": 1
+      },
+      {
+        "name": "Amazon",
+        "count": 1
+      },
+      {
+        "name": "APEX Fintech Services",
+        "count": 1
+      }
+    ],
+    "employer_note": "Top employers may include staffing agencies or aggregators.",
+    "confidence": "Low"
+  },
+  "compensation": {
+    "band": {
+      "currency": "USD",
+      "period": "year",
+      "p25": 146250.0,
+      "median": 169000.0,
+      "p75": 190350.0
+    },
+    "currency": "USD",
+    "local_currency": "USD",
+    "n_disclosed": 9,
+    "disclosure_share": 0.5,
+    "outliers_dropped": 0,
+    "annualised_count": 0,
+    "period_counts": {
+      "annual": 9
+    },
+    "fx_rate": null,
+    "fx_date": null,
+    "note": "ok",
+    "assumptions": [],
+    "warnings": [],
+    "confidence": "Low"
+  },
+  "skills": {
+    "postings_analysed": 18,
+    "top_skills": [],
+    "unique_skills_found": 0,
+    "snippet_caveat": "Skills are extracted from 500-char Adzuna snippets and likely under-count posting requirements.",
+    "confidence": "Low"
+  },
+  "insights": [
+    {
+      "dimension": "demand",
+      "finding": "18 relevant postings screened (from 1579 Adzuna query matches); 100% posted within 30 days (median age 1.4 days).",
+      "confidence": "Low",
+      "n_postings": 18,
+      "evidence_urls": [
+        "https://www.adzuna.com/land/ad/6002350218?se=mDxqFen28RGj6o5JssM-ew&utm_medium=api&utm_source=4a7892e4&v=9EF3DAAC131D16F06323A113A522221554D7D930",
+        "https://www.adzuna.com/details/6002289368?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/6002285511?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249800?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249420?utm_medium=api&utm_source=4a7892e4"
+      ]
+    },
+    {
+      "dimension": "compensation",
+      "finding": "Disclosed annual pay spans 146,250-190,350 USD/year (median 169,000) across 9 postings (50% disclosure; predicted pay excluded).",
+      "confidence": "Low",
+      "n_postings": 9,
+      "evidence_urls": [
+        "https://www.adzuna.com/land/ad/6002350218?se=mDxqFen28RGj6o5JssM-ew&utm_medium=api&utm_source=4a7892e4&v=9EF3DAAC131D16F06323A113A522221554D7D930",
+        "https://www.adzuna.com/details/6002285511?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249800?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249420?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999247785?utm_medium=api&utm_source=4a7892e4"
+      ]
+    },
+    {
+      "dimension": "skills",
+      "finding": "No explicit skills extracted across 18 analysed postings (500-char snippets).",
+      "confidence": "Low",
+      "n_postings": 18,
+      "evidence_urls": [
+        "https://www.adzuna.com/land/ad/6002350218?se=mDxqFen28RGj6o5JssM-ew&utm_medium=api&utm_source=4a7892e4&v=9EF3DAAC131D16F06323A113A522221554D7D930",
+        "https://www.adzuna.com/details/6002289368?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/6002285511?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249800?utm_medium=api&utm_source=4a7892e4",
+        "https://www.adzuna.com/details/5999249420?utm_medium=api&utm_source=4a7892e4"
+      ]
+    }
+  ],
+  "recommendations": {
+    "job_title": "Associate Data Engineer",
+    "salary_band": {
+      "currency": "USD",
+      "period": "year",
+      "p25": 146250.0,
+      "median": 169000.0,
+      "p75": 190350.0
+    },
+    "lead_skills": []
+  },
+  "outlook": {
+    "label": "Competitive",
+    "reason": "High total matches (1,579 > 1,000) drive a Competitive outlook."
+  },
+  "run_notes": {
+    "qa": [
+      {
+        "question": "What specific engineering discipline are you looking for?",
+        "answer": "Software Engineer"
+      },
+      {
+        "question": "Which city or city area in Texas is the position based in?",
+        "answer": "Austin, Texas"
+      },
+      {
+        "question": "Do you have a preferred seniority level for the role?",
+        "answer": "No preference"
+      }
+    ],
+    "searches_run": [
+      {
+        "what": "software engineer",
+        "where": "Austin, Texas",
+        "country": "us",
+        "max_days_old": 60,
+        "pages": 2,
+        "returned": 100,
+        "total": 1579,
+        "note": "live"
+      },
+      {
+        "what": "software engineer",
+        "where": "Austin, Texas",
+        "country": "us",
+        "max_days_old": 90,
+        "pages": 3,
+        "returned": 150,
+        "total": 1930,
+        "note": "live"
+      },
+      {
+        "what": "software engineer",
+        "where": "Austin, Texas",
+        "country": "us",
+        "max_days_old": 90,
+        "pages": 2,
+        "distance": 50,
+        "returned": 100,
+        "total": 2255,
+        "note": "live"
+      }
+    ],
+    "broaden_retries": 2,
+    "postings_fetched": 350,
+    "duplicates_removed": 189,
+    "relevant_postings": 18,
+    "postings_analysed": 18,
+    "assumptions": [],
+    "warnings": []
+  },
+  "attribution": "Jobs by Adzuna (https://www.adzuna.com)"
+}
