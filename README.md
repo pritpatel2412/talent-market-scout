@@ -43,9 +43,9 @@ graph TD;
 	screen_relevance -.-> broaden;
 	screen_relevance -.-> merge_analysis;
 	write_brief --> __end__;
-	classDef default fill:#f2f0ff,line-height:1.2
+	classDef default fill:#f2f0ff,color:#111827,stroke:#6366f1,line-height:1.2
 	classDef first fill-opacity:0
-	classDef last fill:#bfb6fc
+	classDef last fill:#bfb6fc,color:#111827,stroke:#6366f1
 ```
 
 Key routing & resilience behaviors:
