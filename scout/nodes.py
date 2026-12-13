@@ -11,7 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
 from scout import adzuna, analytics, config, llm, prompts
-from scout.schemas import ClarifyDecision, RelevanceScreen
+from scout.schemas import BatchAnalysis, ClarifyDecision, RelevanceScreen
 from scout.state import ScoutState
 
 logger = logging.getLogger(__name__)
@@ -631,9 +631,82 @@ def broaden(state: ScoutState) -> dict[str, Any]:
     return {"retries": next_retry, "broaden_hint": hint}
 
 
+def _invoke_skill_chunk(
+    chunk: list[dict[str, Any]],
+    batch_idx: int,
+    primary: str,
+    backup: str | None,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Extract skills for one posting chunk; split on 413 or record failed_postings."""
+    lines: list[str] = []
+    for ref, posting in enumerate(chunk, 1):
+        title = re.sub(r"\s+", " ", str(posting.get("title") or "")).strip()[:120]
+        desc = re.sub(r"\s+", " ", str(posting.get("description") or "")).strip()[
+            : config.SNIPPET_MAX_CHARS
+        ]
+        lines.append(f"[{ref}] Title: {title}\nText: {desc}")
+    user_msg = "<postings>\n" + "\n\n".join(lines) + "\n</postings>"
+
+    try:
+        chain = llm.structured(
+            BatchAnalysis,
+            primary,
+            backup,
+            max_tokens=min(config.LLM_MAX_TOKENS, 1500),
+        )
+        res: BatchAnalysis = chain.invoke(
+            [SystemMessage(content=prompts.P4_ANALYSE_BATCH), HumanMessage(content=user_msg)]
+        )
+    except Exception as exc:
+        msg_lower = str(exc).lower()
+        if len(chunk) > 1 and ("413" in msg_lower or "too large" in msg_lower):
+            mid = len(chunk) // 2
+            left_res, left_fail, left_warn = _invoke_skill_chunk(chunk[:mid], batch_idx, primary, backup)
+            right_res, right_fail, right_warn = _invoke_skill_chunk(chunk[mid:], batch_idx, primary, backup)
+            return left_res + right_res, left_fail + right_fail, left_warn + right_warn
+        logger.warning("analyse_batch %d failed (%s): %s", batch_idx, primary, exc)
+        return (
+            [],
+            len(chunk),
+            [f"Skill extraction batch {batch_idx} failed ({type(exc).__name__}); {len(chunk)} postings skipped."],
+        )
+
+    skills_by_ref: dict[int, list[str]] = {}
+    for item in res.items:
+        if 1 <= item.ref <= len(chunk) and item.ref not in skills_by_ref:
+            skills_by_ref[item.ref] = [s.strip() for s in item.skills if s.strip()]
+
+    extracted = [
+        {
+            "posting_id": str(posting.get("id") or ""),
+            "batch_idx": batch_idx,
+            "ref": ref,
+            "skills": skills_by_ref.get(ref, []),
+        }
+        for ref, posting in enumerate(chunk, 1)
+    ]
+    return extracted, 0, []
+
+
 def analyse_batch(state: dict[str, Any]) -> dict[str, Any]:
-    """Stub parallel batch worker node."""
-    return {"batch_results": [], "failed_postings": 0}
+    """Extract skills for one Send batch using POOL rotation and fallback."""
+    batch = list(state.get("batch", []))
+    idx = int(state.get("idx", 0))
+    if not batch:
+        return {"batch_results": [], "failed_postings": 0}
+
+    pool = config.MODEL_POOL or (config.MODEL_SMART,)
+    primary = pool[idx % len(pool)]
+    backup = pool[(idx + 1) % len(pool)] if len(pool) > 1 else None
+
+    results, failed, warnings = _invoke_skill_chunk(batch, idx, primary, backup)
+    update: dict[str, Any] = {
+        "batch_results": results,
+        "failed_postings": failed,
+    }
+    if warnings:
+        update["warnings"] = warnings
+    return update
 
 
 def merge_analysis(state: ScoutState) -> dict[str, Any]:

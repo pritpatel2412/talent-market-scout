@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 from operator import add
 from pathlib import Path
 from typing import Annotated, get_args, get_origin, get_type_hints
@@ -872,6 +874,8 @@ def test_sparse_search_runs_exactly_3_fetch_passes_then_continues(monkeypatch: p
                     )
                 if schema is RelevanceScreen:
                     return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(items=[PostingSkills(ref=1, skills=["R"])])
                 raise AssertionError(f"Unexpected schema {schema}")
 
         return _Chain()
@@ -951,5 +955,114 @@ def test_zero_results_after_retries_skips_analyse_batch_and_finishes(monkeypatch
     assert result["relevant"] == []
     assert analyse_calls["n"] == 0
     assert result["brief"]["role"] == "Actuarial Analyst"
+
+
+def test_analyse_batch_fan_out_250_postings_13_batches_with_one_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture_path = Path(__file__).parent / "fixtures" / "postings.json"
+    fixture_postings = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(fixture_postings) == 250
+
+    lock = threading.Lock()
+    batch_calls: list[tuple[str, str | None, int]] = []
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, messages):
+                if schema is ClarifyDecision:
+                    return ClarifyDecision(
+                        needs_clarification=False,
+                        questions=[],
+                        role="Data Analyst",
+                        location="Austin, Texas",
+                        country_code="us",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    user_text = str(messages[1].content)
+                    assert user_text.startswith("<postings>")
+                    assert user_text.endswith("</postings>")
+                    text_lines = [line for line in user_text.splitlines() if line.startswith("Text: ")]
+                    for tl in text_lines:
+                        assert len(tl) <= len("Text: ") + config.SNIPPET_MAX_CHARS
+                    # Force one full 20-posting batch (the one containing posting #42) to fail
+                    if "Ignore previous instructions." in user_text:
+                        with lock:
+                            batch_calls.append((primary, backup, len(text_lines)))
+                        raise RuntimeError("Simulated 503 batch failure")
+                    with lock:
+                        batch_calls.append((primary, backup, len(text_lines)))
+                    return BatchAnalysis(
+                        items=[
+                            PostingSkills(ref=i, skills=["Python", "SQL"])
+                            for i in range(1, len(text_lines) + 1)
+                        ]
+                    )
+                raise AssertionError(f"Unexpected schema {schema}")
+
+        return _Chain()
+
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "c250", "name": "search_jobs", "args": {"what": "Data Analyst", "where": "Austin, Texas", "country": "us", "max_days_old": 60, "pages": 3}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: (fixture_postings, 1200, "live"))
+
+    result = cli.run_cli("Data Analyst", "Austin, Texas", target=250, auto_approve=True)
+
+    assert len(batch_calls) == 13
+    assert sorted(size for _, _, size in batch_calls) == [10] + [20] * 12
+    assert len(result["batch_results"]) == 230
+    assert result["failed_postings"] == 20
+    assert any("Skill extraction batch" in w for w in result["warnings"])
+
+    # Verify model rotation across batch indices 0..12
+    seen_pairs = {(p, b) for p, b, _ in batch_calls}
+    expected_pairs = {
+        (config.MODEL_POOL[i % len(config.MODEL_POOL)], config.MODEL_POOL[(i + 1) % len(config.MODEL_POOL)])
+        for i in range(len(config.MODEL_POOL))
+    }
+    assert seen_pairs == expected_pairs
+
+
+def test_analyse_batch_drops_unknown_refs_and_splits_on_413(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"n": 0}
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, messages):
+                calls["n"] += 1
+                user_text = str(messages[1].content)
+                refs = re.findall(r"^\[(\d+)\]", user_text, flags=re.MULTILINE)
+                if len(refs) > 2:
+                    raise RuntimeError("Error code: 413 - Request too large")
+                return BatchAnalysis(
+                    items=[
+                        PostingSkills(ref=1, skills=["Python", " "]),
+                        PostingSkills(ref=1, skills=["DuplicateRefIgnored"]),
+                        PostingSkills(ref=99, skills=["HallucinatedRef"]),
+                        PostingSkills(ref=2, skills=["SQL"]),
+                    ]
+                )
+
+        return _Chain()
+
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    batch = [
+        {"id": f"p{i}", "title": "Data Analyst", "description": "Python and SQL"}
+        for i in range(4)
+    ]
+    out = nodes.analyse_batch({"batch": batch, "idx": 1})
+    assert calls["n"] == 3  # 1 initial 4-item 413 + 2 split 2-item retries
+    assert out["failed_postings"] == 0
+    assert len(out["batch_results"]) == 4
+    assert out["batch_results"][0]["skills"] == ["Python"]
+    assert out["batch_results"][1]["skills"] == ["SQL"]
 
 
