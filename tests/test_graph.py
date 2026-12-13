@@ -1602,3 +1602,190 @@ def test_approve_plan_skipped_with_auto_approve_flag(monkeypatch: pytest.MonkeyP
     assert "__interrupt__" not in result
 
 
+def test_streamlit_clear_sample_and_rerun_does_not_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    st.cache_resource.clear()
+    llm_calls = {"n": 0}
+    sample_postings = [
+        {
+            "id": f"st-{i}",
+            "title": "Data Analyst",
+            "company": f"Co {i}",
+            "location": "Bangalore",
+            "description": "Python and SQL.",
+            "created": "2026-12-10T00:00:00Z",
+            "salary_min": None,
+            "salary_max": None,
+            "salary_is_predicted": "0",
+            "redirect_url": f"https://example.com/st/{i}",
+        }
+        for i in range(30)
+    ]
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, _messages):
+                llm_calls["n"] += 1
+                if schema is ClarifyDecision:
+                    return ClarifyDecision(
+                        needs_clarification=False,
+                        questions=[],
+                        role="Data Analyst",
+                        location="Bangalore",
+                        country_code="in",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(
+                        items=[PostingSkills(ref=i, skills=["Python", "SQL"]) for i in range(1, 31)]
+                    )
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Bangalore Data Analyst market brief rendered cleanly.",
+                        suggested_job_title="Data Analyst",
+                        outlook_reason="30 postings retrieved.",
+                    )
+                raise AssertionError(schema)
+
+        return _Chain()
+
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "c1", "name": "search_jobs", "args": {"what": "Data Analyst", "where": "Bangalore", "country": "in", "max_days_old": 60, "pages": 2}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: (sample_postings, 293, "live"))
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(app_path, default_timeout=15).run()
+    assert not at.exception
+    tid_initial = at.session_state["thread_id"]
+
+    at.text_input(key="input_role").set_value("Data Analyst")
+    at.text_input(key="input_location").set_value("Bangalore")
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert at.session_state["interrupt_payload"]["type"] == "approve_plan"
+    tid_active = at.session_state["thread_id"]
+    assert tid_active != tid_initial
+
+    # Approve search plan
+    at.form_submit_button[1].click().run()
+    assert not at.exception
+    assert at.session_state["interrupt_payload"] is None
+    assert at.session_state["result_state"] is not None
+    assert any("Talent Market Brief: Data Analyst - Bangalore" in m.value for m in at.markdown)
+
+    # Extra rerun must NOT restart the graph or change thread_id
+    calls_before_rerun = llm_calls["n"]
+    at.run()
+    assert not at.exception
+    assert at.session_state["thread_id"] == tid_active
+    assert llm_calls["n"] == calls_before_rerun
+    assert any("Talent Market Brief: Data Analyst - Bangalore" in m.value for m in at.markdown)
+
+
+def test_streamlit_ambiguous_sample_both_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    st.cache_resource.clear()
+
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, messages):
+                if schema is ClarifyDecision:
+                    text = str(messages[1].content)
+                    if "Previous clarification Q&A" in text:
+                        return ClarifyDecision(
+                            needs_clarification=False,
+                            questions=[],
+                            role="Software Engineer",
+                            location="Austin, Texas",
+                            country_code="us",
+                            seniority=None,
+                            assumptions=[],
+                        )
+                    return ClarifyDecision(
+                        needs_clarification=True,
+                        questions=["What engineering discipline?", "Whole Texas or a city?"],
+                        role="Engineer",
+                        location="Texas",
+                        country_code="us",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(items=[PostingSkills(ref=1, skills=["Python"])])
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Austin Software Engineer market brief.",
+                        suggested_job_title="Software Engineer",
+                        outlook_reason="30 postings retrieved.",
+                    )
+                raise AssertionError(schema)
+
+        return _Chain()
+
+    postings = [
+        {
+            "id": f"tx-{i}",
+            "title": "Software Engineer",
+            "company": f"Co {i}",
+            "location": "Austin, Texas",
+            "description": "Python",
+            "created": "2026-12-10T00:00:00Z",
+            "salary_min": None,
+            "salary_max": None,
+            "salary_is_predicted": "0",
+            "redirect_url": f"https://example.com/tx/{i}",
+        }
+        for i in range(30)
+    ]
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "c1", "name": "search_jobs", "args": {"what": "Software Engineer", "where": "Austin, Texas", "country": "us"}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: (postings, 500, "live"))
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(app_path, default_timeout=15).run()
+    at.text_input(key="input_role").set_value("Engineer")
+    at.text_input(key="input_location").set_value("Texas")
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert at.session_state["interrupt_payload"]["type"] == "clarify"
+
+    tid = at.session_state["thread_id"]
+    at.text_input(key=f"clarify_{tid}_0").set_value("Software Engineer")
+    at.text_input(key=f"clarify_{tid}_1").set_value("Austin, Texas")
+    at.form_submit_button[1].click().run()
+    assert not at.exception
+    assert at.session_state["interrupt_payload"]["type"] == "approve_plan"
+
+    # Edit search at second pause
+    at.text_area(key=f"plan_json_{tid}").set_value(
+        json.dumps([{"what": "Backend Engineer", "where": "Austin, Texas", "max_days_old": 45, "pages": 1}])
+    )
+    # Index 2 is "Run edited searches" (0=Run market scout, 1=Approve and run, 2=Run edited searches)
+    at.form_submit_button[2].click().run()
+    assert not at.exception
+    assert at.session_state["interrupt_payload"] is None
+    assert at.session_state["result_state"]["searches_run"][0]["what"] == "Backend Engineer"
+    assert any("Talent Market Brief: Software Engineer - Austin, Texas" in m.value for m in at.markdown)
+
+
