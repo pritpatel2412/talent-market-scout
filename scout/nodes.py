@@ -10,8 +10,8 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
-from scout import adzuna, analytics, config, llm, prompts
-from scout.schemas import BatchAnalysis, ClarifyDecision, RelevanceScreen
+from scout import adzuna, analytics, config, llm, prompts, render
+from scout.schemas import BatchAnalysis, BriefNarrative, ClarifyDecision, RelevanceScreen
 from scout.state import ScoutState
 
 logger = logging.getLogger(__name__)
@@ -788,18 +788,55 @@ def merge_analysis(state: ScoutState) -> dict[str, Any]:
 
 
 def write_brief(state: ScoutState) -> dict[str, Any]:
-    """Stub brief writer node."""
+    """Generate narrative with P5 + number_guard (skipped when 0 relevant postings) and render brief."""
     decision = state.get("decision", {})
     req = state.get("request", {})
-    role = str(decision.get("role") or req.get("role", ""))
-    location = str(decision.get("location") or req.get("location", ""))
-    summary = f"Skeleton brief for {role} in {location} (stub run)."
-    return {
-        "brief": {
-            "role": role,
-            "location": location,
-            "summary": summary,
-            "stats": state.get("stats", {}),
-        },
-        "brief_markdown": f"# Talent Market Brief: {role} ({location})\n\n{summary}\n",
+    role = str(decision.get("role") or req.get("role") or "").strip()
+    location = str(decision.get("location") or req.get("location") or "").strip()
+    relevant = list(state.get("relevant", []))
+    stats = dict(state.get("stats", {}))
+
+    titles = render.common_titles(relevant, role)
+    fallback = render.fallback_narrative(role, location, stats, titles)
+    warnings: list[str] = []
+
+    if not relevant:
+        narrative = fallback
+    else:
+        facts = render.build_facts_text(role, location, stats, titles)
+        outlook_label = str(stats.get("outlook", {}).get("label") or "Competitive")
+        try:
+            chain = llm.structured(BriefNarrative, config.MODEL_SMART, config.MODEL_FAST)
+            llm_out: BriefNarrative = chain.invoke(
+                [
+                    SystemMessage(content=prompts.P5_WRITE_BRIEF.format(label=outlook_label)),
+                    HumanMessage(content=facts),
+                ]
+            )
+            checked: dict[str, str] = {}
+            for field_name in ("summary", "suggested_job_title", "outlook_reason"):
+                raw_val = str(getattr(llm_out, field_name) or "").strip()
+                ok, bad_nums = analytics.number_guard(raw_val, facts)
+                if not ok or not raw_val:
+                    if not ok:
+                        warnings.append(
+                            f"number_guard replaced brief.{field_name} (unverified numbers: {', '.join(bad_nums)})."
+                        )
+                    checked[field_name] = str(getattr(fallback, field_name))
+                else:
+                    checked[field_name] = raw_val
+            narrative = BriefNarrative(**checked)
+        except Exception as exc:
+            logger.warning("write_brief LLM failed; using Python fallback narrative: %s", exc)
+            warnings.append(f"Brief narrative LLM failed ({type(exc).__name__}); using Python template.")
+            narrative = fallback
+
+    brief = render.build_market_brief(state, narrative, extra_warnings=warnings)
+    brief_markdown = render.render_markdown(brief)
+    update: dict[str, Any] = {
+        "brief": brief.model_dump(),
+        "brief_markdown": brief_markdown,
     }
+    if warnings:
+        update["warnings"] = warnings
+    return update

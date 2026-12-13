@@ -14,6 +14,7 @@ from scout.analytics import (
     dedupe,
     demand,
     normalise_skill,
+    number_guard,
     outlook,
     salary,
     skills,
@@ -311,3 +312,18 @@ def test_build_insights_caps_evidence_urls_at_5() -> None:
     assert len(insights) == 3
     for ins in insights:
         assert len(ins["evidence_urls"]) <= 5
+
+
+def test_number_guard_accepts_exact_and_rejects_unverified_numbers() -> None:
+    facts = "Relevant postings: 96; Adzuna matches: 293; median pay 104,000 USD (6.0% disclosure)."
+    ok, bad = number_guard("Market has 96 relevant roles out of 293 matches at 104000 USD (6%).", facts)
+    assert ok is True
+    assert bad == []
+
+    ok2, bad2 = number_guard("Market has 95 relevant roles and average pay 120,000 USD.", facts)
+    assert ok2 is False
+    assert bad2 == ["95", "120,000"]
+
+    ok3, bad3 = number_guard("Demand is strong with no numbers written.", facts)
+    assert ok3 is True
+    assert bad3 == []

@@ -559,3 +559,20 @@ def build_insights(
             evidence_urls=skill_urls,
         ).model_dump(),
     ]
+
+
+_NUM_TOKEN_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _normalise_num_token(token: str) -> str:
+    cleaned = token.replace(",", "")
+    if "." in cleaned:
+        cleaned = cleaned.rstrip("0").rstrip(".")
+    return cleaned
+
+
+def number_guard(llm_text: str, facts: str) -> tuple[bool, list[str]]:
+    """Verify every numeric token in LLM prose appears in the facts string."""
+    allowed = {_normalise_num_token(tok) for tok in _NUM_TOKEN_RE.findall(facts or "")}
+    bad = [tok for tok in _NUM_TOKEN_RE.findall(llm_text or "") if _normalise_num_token(tok) not in allowed]
+    return len(bad) == 0, bad

@@ -462,7 +462,8 @@ def test_cli_skeleton_runs_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result["retries"] == config.MAX_RETRIES
     assert result["brief"]["role"] == "x"
     assert result["brief"]["location"] == "y"
-    assert "Skeleton brief for x in y" in result["brief_markdown"]
+    assert "Talent Market Brief: x - y" in result["brief_markdown"]
+    assert "Jobs by Adzuna" in result["brief_markdown"]
 
 
 def test_hitl_clear_request_does_not_pause(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -876,6 +877,12 @@ def test_sparse_search_runs_exactly_3_fetch_passes_then_continues(monkeypatch: p
                     return RelevanceScreen(irrelevant_refs=[])
                 if schema is BatchAnalysis:
                     return BatchAnalysis(items=[PostingSkills(ref=1, skills=["R"])])
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Actuarial Analyst market in Mysore has sparse demand.",
+                        suggested_job_title="Actuarial Analyst",
+                        outlook_reason="Low match volume and sparse postings.",
+                    )
                 raise AssertionError(f"Unexpected schema {schema}")
 
         return _Chain()
@@ -1000,6 +1007,12 @@ def test_analyse_batch_fan_out_250_postings_13_batches_with_one_failure(monkeypa
                             for i in range(1, len(text_lines) + 1)
                         ]
                     )
+                if schema is BriefNarrative:
+                    return BriefNarrative(
+                        summary="Data Analyst hiring in Austin, Texas shows 250 relevant postings across 1200 Adzuna matches.",
+                        suggested_job_title="Data Analyst",
+                        outlook_reason="High match volume across 1200 matches.",
+                    )
                 raise AssertionError(f"Unexpected schema {schema}")
 
         return _Chain()
@@ -1072,5 +1085,104 @@ def test_analyse_batch_drops_unknown_refs_and_splits_on_413(monkeypatch: pytest.
     assert len(out["batch_results"]) == 4
     assert out["batch_results"][0]["skills"] == ["Python"]
     assert out["batch_results"][1]["skills"] == ["SQL"]
+
+
+def test_write_brief_skips_llm_when_zero_postings(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_called(*_a, **_kw):
+        raise AssertionError("write_brief must skip LLM when relevant postings is empty")
+
+    monkeypatch.setattr(llm, "structured", fail_if_called)
+    out = nodes.write_brief(
+        {
+            "request": {"role": "Actuarial Analyst", "location": "Mysore"},
+            "decision": {"role": "Actuarial Analyst", "location": "Mysore", "country_code": "in"},
+            "relevant": [],
+            "searches_run": [{"what": "Actuarial Analyst", "where": "Mysore", "returned": 0, "total": 0, "note": "live"}],
+            "retries": 2,
+            "stats": {
+                "demand": {"relevant_count": 0, "total_matches": 0, "share_7d": 0.0, "share_30d": 0.0, "median_age_days": None, "top_employers": [], "confidence": "Low"},
+                "compensation": {"band": None, "n_disclosed": 0, "disclosure_share": 0.0, "confidence": "Low"},
+                "skills": {"postings_analysed": 0, "top_skills": [], "confidence": "Low"},
+                "confidence": {"demand": "Low", "compensation": "Low", "skills": "Low"},
+                "outlook": {"label": "Hard to fill", "reason": "Data is insufficient: 0 relevant postings found."},
+                "insights": [],
+                "postings_analysed": 0,
+            },
+        }
+    )
+    validated = MarketBrief(**out["brief"])
+    assert "Insufficient market data" in validated.summary
+    assert "Jobs by Adzuna" in out["brief_markdown"]
+
+
+def test_write_brief_number_guard_replaces_hallucinated_numbers_and_writes_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_structured(schema, primary, backup=None, max_tokens=2000):
+        class _Chain:
+            def invoke(self, _messages):
+                if schema is ClarifyDecision:
+                    return ClarifyDecision(
+                        needs_clarification=False,
+                        questions=[],
+                        role="Data Analyst",
+                        location="Bangalore",
+                        country_code="in",
+                        seniority=None,
+                        assumptions=[],
+                    )
+                if schema is RelevanceScreen:
+                    return RelevanceScreen(irrelevant_refs=[])
+                if schema is BatchAnalysis:
+                    return BatchAnalysis(
+                        items=[PostingSkills(ref=i, skills=["Python", "SQL"]) for i in range(1, 31)]
+                    )
+                if schema is BriefNarrative:
+                    # Inject hallucinated number 999 into summary, valid prose into outlook_reason
+                    return BriefNarrative(
+                        summary="There are 999 Data Analyst openings at 1500000 INR.",
+                        suggested_job_title="Data Analyst",
+                        outlook_reason="Competitive market across 293 Adzuna matches.",
+                    )
+                raise AssertionError(schema)
+
+        return _Chain()
+
+    postings = [
+        {
+            "id": f"b-{i}",
+            "title": "Data Analyst",
+            "company": f"Co {i}",
+            "location": "Bangalore",
+            "description": "Python and SQL required.",
+            "created": "2026-12-10T00:00:00Z",
+            "salary_min": 1_000_000 if i < 5 else None,
+            "salary_max": 1_200_000 if i < 5 else None,
+            "salary_is_predicted": "0",
+            "redirect_url": f"https://example.com/b/{i}",
+        }
+        for i in range(30)
+    ]
+    monkeypatch.setattr(llm, "structured", fake_structured)
+    monkeypatch.setattr(
+        llm,
+        "tool_llm",
+        _fake_tool_llm_factory(
+            [[{"id": "c1", "name": "search_jobs", "args": {"what": "Data Analyst", "where": "Bangalore", "country": "in", "max_days_old": 60, "pages": 1}}]]
+        ),
+    )
+    monkeypatch.setattr(adzuna, "search", lambda *a, **kw: (postings, 293, "live"))
+
+    out_dir = tmp_path / "sample_out"
+    result = cli.run_cli("Data Analyst", "Bangalore", auto_approve=True, out_dir=out_dir)
+
+    brief_model = MarketBrief(**result["brief"])
+    assert "999" not in brief_model.summary
+    assert "Screened 30 relevant postings" in brief_model.summary
+    assert any("number_guard replaced brief.summary" in w for w in brief_model.run_notes.warnings)
+    assert (out_dir / "brief.json").exists()
+    assert (out_dir / "brief.md").exists()
+    assert (out_dir / "questions.json").exists()
+    assert json.loads((out_dir / "brief.json").read_text(encoding="utf-8"))["role"] == "Data Analyst"
 
 
